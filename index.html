@@ -8,6 +8,8 @@
 <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/exceljs/4.4.0/exceljs.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/dist/umd/supabase.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf-lib/1.17.1/pdf-lib.min.js"></script>
 <style>
 :root{
   --bg:#f5f4f0; --card:#fff; --border:#e2e0da; --border2:#c9c7c0;
@@ -146,12 +148,12 @@ body.readonly .actions,body.readonly #noteinp,body.readonly #btnOcr,body.readonl
     </div>
     <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:12px">
       <div class="dropzone" id="dzX" onclick="document.getElementById('fX').click()">
-        <b>Aging spreadsheet</b><br><span class="small">click or drop .xlsx here</span>
-        <input type="file" id="fX" accept=".xlsx,.xls,.csv" class="hidden">
+        <b>Aging spreadsheet</b><br><span class="small">click or drop .xlsx here — or drop the whole .zip and I'll sort it out</span>
+        <input type="file" id="fX" accept=".xlsx,.xls,.csv,.zip" class="hidden">
       </div>
       <div class="dropzone" id="dzP" onclick="document.getElementById('fP').click()">
-        <b>Invoice backup</b><br><span class="small">click or drop .pdf here (optional)</span>
-        <input type="file" id="fP" accept=".pdf" class="hidden">
+        <b>Invoice backup</b><br><span class="small">click or drop .pdf here — several PDFs or a .zip are fine (optional)</span>
+        <input type="file" id="fP" accept=".pdf,.zip" multiple class="hidden">
       </div>
     </div>
     <p class="small" style="margin:0 0 12px"><a href="#" onclick="pdfOnlyStart();return false" style="color:var(--blue)">No spreadsheet? If the summary list is a page inside the PDF, click here and I'll read it from there</a></p>
@@ -807,7 +809,7 @@ async function goImport(){
   if (!blds.length){ $("inBuilding").value = "__new__"; $("inBuildingNew").classList.remove("hidden"); }
   const now = new Date();
   $("inPeriod").value = now.getFullYear() + "-" + String(now.getMonth()+1).padStart(2,"0") + "-" + String(now.getDate()).padStart(2,"0");
-  $("fX").value = ""; $("fP").value = "";
+  $("fX").value = ""; $("fP").value = ""; S.imp.pdfParts = null;
   $("dzX").classList.remove("has"); $("dzP").classList.remove("has");
   $("dzX").querySelector("b").textContent = "Aging spreadsheet";
   $("dzP").querySelector("b").textContent = "Invoice backup";
@@ -822,7 +824,8 @@ async function goImport(){
   el.addEventListener("drop", e => {
     e.preventDefault();
     const f = e.dataTransfer.files[0];
-    if (f) (id === "dzX" ? handleXlsx : handlePdf)(f);
+    const fs = [...(e.dataTransfer.files || [])];
+    if (fs.length) handleDropped(fs, id === "dzX");
   });
 });
 function getBuilding(){
@@ -837,8 +840,121 @@ function bldChanged(){
 function importValidate(){
   $("btnStart").disabled = !(S.imp.rows.length && getBuilding() && $("inPeriod").value);
 }
-$("fX").addEventListener("change", e => e.target.files[0] && handleXlsx(e.target.files[0]));
-$("fP").addEventListener("change", e => e.target.files[0] && handlePdf(e.target.files[0]));
+$("fX").addEventListener("change", e => { const f = [...e.target.files]; if (f.length) handleDropped(f, true); });
+$("fP").addEventListener("change", e => { const f = [...e.target.files]; if (f.length) handleDropped(f, false); });
+
+/* A payables package arrives as a zip, or as a spreadsheet plus a pile of
+   separate invoice PDFs. Sort whatever was handed over into the one
+   spreadsheet and one backup PDF the rest of the app expects. */
+const isPdf = f => /\.pdf$/i.test(f.name);
+const isSheet = f => /\.(xlsx|xls|csv)$/i.test(f.name);
+const isZip = f => /\.zip$/i.test(f.name) || f.type === "application/zip";
+function natCmp(a, b){ return String(a).localeCompare(String(b), undefined, { numeric: true, sensitivity: "base" }); }
+
+async function unzipFiles(file){
+  if (!window.JSZip) throw new Error("the unzip library didn't load — check your connection and reload");
+  const zip = await JSZip.loadAsync(await file.arrayBuffer());
+  const out = [];
+  const names = Object.keys(zip.files).sort(natCmp);
+  for (const n of names){
+    const entry = zip.files[n];
+    /* skip folders, macOS resource forks and hidden junk */
+    if (entry.dir || /(^|\/)(__MACOSX|\.)/.test(n)) continue;
+    if (!isPdf({ name: n }) && !isSheet({ name: n })) continue;
+    const blob = await entry.async("blob");
+    out.push(new File([blob], n.replace(/^.*[\/\\]/, ""), { type: isPdf({ name: n }) ? "application/pdf" : "" }));
+  }
+  return out;
+}
+
+async function handleDropped(files, preferSheet){
+  try{
+    let list = [];
+    for (const f of files){
+      if (isZip(f)){
+        const inner = await unzipFiles(f);
+        if (!inner.length) { toast("That zip had no spreadsheet or PDF in it."); return; }
+        list = list.concat(inner);
+      } else list.push(f);
+    }
+    const sheets = list.filter(isSheet).sort((a, b) => natCmp(a.name, b.name));
+    const pdfs = list.filter(isPdf).sort((a, b) => natCmp(a.name, b.name));
+    if (!sheets.length && !pdfs.length) return toast("Nothing I can read in there — I need an .xlsx or .pdf.");
+    if (pdfs.length) await usePdfs(pdfs);
+    if (sheets.length) await handleXlsx(sheets[0]);
+    else if (preferSheet && !sheets.length && pdfs.length) toast("No spreadsheet in there — add the aging, or use the \u201cNo spreadsheet?\u201d link below.");
+    if (sheets.length > 1) toast("Found " + sheets.length + " spreadsheets; used " + sheets[0].name + ".");
+  } catch(err){ toast("Couldn't open that: " + err.message); }
+}
+
+/* Several PDFs become one backup, in filename order, and we remember which
+   pages came from which file so each line can be linked to its own invoice. */
+async function usePdfs(pdfs){
+  if (pdfs.length === 1){ S.imp.pdfParts = [{ name: pdfs[0].name, start: 0, count: null }]; return handlePdf(pdfs[0]); }
+  if (!window.PDFLib) throw new Error("the PDF library didn't load — check your connection and reload");
+  $("dzP").querySelector("b").textContent = "Combining " + pdfs.length + " PDFs\u2026";
+  const out = await PDFLib.PDFDocument.create();
+  const parts = [];
+  const skipped = [];
+  for (const f of pdfs){
+    try{
+      const src = await PDFLib.PDFDocument.load(await f.arrayBuffer(), { ignoreEncryption: true });
+      const idx = src.getPageIndices();
+      const copied = await out.copyPages(src, idx);
+      const start = out.getPageCount();
+      copied.forEach(pg => out.addPage(pg));
+      parts.push({ name: f.name, start: start, count: idx.length });
+    } catch(e){ skipped.push(f.name); }
+  }
+  if (!out.getPageCount()) throw new Error("none of those PDFs could be read");
+  const bytes = await out.save();
+  S.imp.pdfParts = parts;
+  handlePdf(new File([bytes], "backup (" + parts.length + " invoices).pdf", { type: "application/pdf" }));
+  toast("Combined " + parts.length + " PDFs into one backup (" + out.getPageCount() + " pages)."
+        + (skipped.length ? " Couldn't read: " + skipped.join(", ") : ""));
+}
+
+/* Filenames usually name the invoice or the vendor, which beats reading the
+   scan: link each line to the pages that came from its own PDF. */
+function fileNamesVendor(base, vendor){
+  const ft = vtokens(base), vt = vtokens(vendor);
+  if (!vt.length || !ft.length || ft.length < vt.length) return false;
+  if (vt.length < 2 && vt[0].length < 4) return false;
+  for (let i = 0; i + vt.length <= ft.length; i++){
+    let ok = true;
+    for (let j = 0; j < vt.length; j++) if (!tokEq(vt[j], ft[i + j])){ ok = false; break; }
+    if (ok) return true;
+  }
+  return false;
+}
+function linkPagesFromFilenames(rows, parts){
+  if (!parts || parts.length < 2) return 0;
+  let n = 0;
+  const used = new Set();
+  parts.forEach(pt => {
+    if (pt.count == null) return;
+    const base = String(pt.name).replace(/\.pdf$/i, "");
+    const sq = base.toLowerCase().replace(/[^a-z0-9]/g, "");
+    let hit = -1;
+    rows.forEach((r, i) => {                       // invoice number in the filename
+      if (hit >= 0 || used.has(i)) return;
+      const iv = normInv(r.inv);
+      if (iv && iv.length >= 4 && sq.indexOf(iv) >= 0) hit = i;
+    });
+    if (hit < 0) rows.forEach((r, i) => {          // else the vendor's name
+      if (hit >= 0 || used.has(i)) return;
+      if (fileNamesVendor(base, r.vendor)) hit = i;
+    });
+    if (hit < 0) return;
+    used.add(hit);
+    const r = rows[hit];
+    r.pages = Array.from({ length: pt.count }, (_, k) => pt.start + k);
+    r.page = r.pages[0];
+    r.pageSrc = "file";
+    n++;
+  });
+  return n;
+}
 $("fBak").addEventListener("change", e => { if (e.target.files[0]) handleBackupFile(e.target.files[0]); e.target.value = ""; });
 $("fLatePdf").addEventListener("change", async e => {
   const f = e.target.files[0];
@@ -940,6 +1056,8 @@ async function startReview(){
   const id = vkey(building) + "|" + period;
   const existing = await dbGet("months", id);
   if (existing && !confirm(moLabel(period) + " for " + building + " already exists. Replace it? Your saved statuses on it will be lost.")) return;
+  const nFromNames = linkPagesFromFilenames(S.imp.rows, S.imp.pdfParts);
+  if (nFromNames) toast("Linked " + nFromNames + " lines to their own invoice PDF by filename.");
   const M = { id, building, period, rows: S.imp.rows, xlsxName: S.imp.xlsxName, summaryPage: (S.imp.summaryPage == null ? null : S.imp.summaryPage), savedAt: Date.now() };
   await dbPut("months", M);
   if (S.imp.map) await dbPut("kv", { k: "map|" + vkey(building), v: { map: S.imp.map, labels: S.imp.labels || null } });
@@ -1698,7 +1816,7 @@ async function loadPdf(id){
       runOcr();
     } else if (rec.ocr){
       if (S.M.matchVer !== MATCH_VER && !S.readonly){
-        S.M.rows.forEach(r => { if (!r.pageManual){ r.pages = []; r.page = null; } });
+        S.M.rows.forEach(r => { if (!r.pageManual && r.pageSrc !== "file"){ r.pages = []; r.page = null; } });
         const k = autoMatch(S.M.rows, rec.ocr, S.M.summaryPage);
         S.M.matchVer = MATCH_VER;
         saveSoon(); renderTable();
@@ -1863,7 +1981,7 @@ async function runOcr(){
   }
   /* Drop the links this matcher made last time so a re-run can correct them;
      anything linked by hand stays. */
-  S.M.rows.forEach(r => { if (!r.pageManual){ r.pages = []; r.page = null; } });
+  S.M.rows.forEach(r => { if (!r.pageManual && r.pageSrc !== "file"){ r.pages = []; r.page = null; } });
   const n = autoMatch(S.M.rows, texts, S.M.summaryPage);
   S.M.matchVer = MATCH_VER;
   saveSoon(); renderPdf(); renderTable();
