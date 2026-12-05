@@ -3,6 +3,12 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<!-- This page is one file and is replaced in place when it is fixed. Without
+     these a browser keeps serving the copy it already has, so a fix that is
+     live looks like a fix that never shipped. -->
+<meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
+<meta http-equiv="Pragma" content="no-cache">
+<meta http-equiv="Expires" content="0">
 <title>Payables review</title>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
@@ -96,6 +102,7 @@ body.readonly .actions,body.readonly #noteinp,body.readonly #btnOcr,body.readonl
 
 <header>
   <h1 style="cursor:pointer" onclick="goHome()">Payables review</h1>
+  <span class="muted small" id="hdrbuild" title="Which build of this page you are looking at. If this does not match what you were told to expect, your browser is showing a cached copy — reload with Ctrl+Shift+R (Cmd+Shift+R on a Mac)."></span>
   <span id="hdrctx" class="muted small"></span>
   <span style="flex:1"></span>
   <span id="hdrprog" class="muted small"></span>
@@ -170,6 +177,7 @@ body.readonly .actions,body.readonly #noteinp,body.readonly #btnOcr,body.readonl
       <h3 style="font-size:14px;margin:14px 0 8px">Check the columns</h3>
       <p class="small muted" style="margin-top:0">I guessed which column is which. Fix any that are wrong — the choice is remembered for this building.</p>
       <div id="maprows"></div>
+      <div id="markbox" class="hidden"></div>
       <h3 style="font-size:14px;margin:14px 0 6px">Preview — <span id="pvcount"></span></h3>
       <div class="preview" id="pvtable"></div>
     </div>
@@ -221,7 +229,7 @@ body.readonly .actions,body.readonly #noteinp,body.readonly #btnOcr,body.readonl
         <button id="btnMax" onclick="togglePdfMax()" title="Hide the table so the invoice fills the screen — arrows and A/Q/H still work">⛶ Bigger</button>
         <button id="btnPop" onclick="popOut()" title="Open the invoice in its own window — drag it to your second screen; it follows along as you click lines">🗗 Second window</button>
         <button id="btnLink" onclick="linkPage()" title="Remember that this PDF page belongs to the selected line">📎 Link page to row</button>
-        <button id="btnOcr" onclick="runOcr()" title="Reads the scanned pages and automatically links each line to its invoice page">✨ Auto-match pages</button>
+        <button id="btnOcr" onclick="runOcr(true)" title="Reads the backup PDF and links each line to its invoice page, by invoice number, amount and vendor name">✨ Auto-match pages</button>
       </div>
       <div id="ocrbar"></div>
       <div id="pdfwrap"><canvas id="pdfcanvas"></canvas><div id="nopdf" class="hidden" style="color:#fff;padding:40px 20px"><span id="nopdfmsg">No backup PDF attached to this package.</span><br><br><button onclick="document.getElementById('fLatePdf').click()">＋ Add the backup PDF</button> <button id="btnPdfRetry" class="hidden" onclick="retryPdf()">Try again</button><input type="file" id="fLatePdf" accept=".pdf" class="hidden"></div></div>
@@ -296,7 +304,7 @@ async function dbGet(st, key){
       if (error) return undefined;
       _pdfBlobCache[key] = data;
     }
-    return { id: key, blob: _pdfBlobCache[key], name: meta.v.name || "", ocr: meta.v.ocr || null };
+    return { id: key, blob: _pdfBlobCache[key], name: meta.v.name || "", ocr: meta.v.ocr || null, ocrVer: meta.v.ocrVer || 1 };
   }
   const { data, error } = await sb.from("kv").select("*").eq("k", key).maybeSingle();
   if (error) throw error;
@@ -317,7 +325,9 @@ async function dbPut(st, v){
       _pdfBlobCache[v.id] = v.blob;
     }
     const prev = await dbGet("kv", "pdfmeta|" + v.id);
-    await dbPut("kv", { k: "pdfmeta|" + v.id, v: { exists: true, name: v.name || (prev && prev.v && prev.v.name) || "", ocr: v.ocr || (prev && prev.v && prev.v.ocr) || null } });
+    const keepOcr = v.ocr || (prev && prev.v && prev.v.ocr) || null;
+    const keepVer = v.ocr ? (v.ocrVer || 1) : (prev && prev.v && prev.v.ocrVer) || 1;
+    await dbPut("kv", { k: "pdfmeta|" + v.id, v: { exists: true, name: v.name || (prev && prev.v && prev.v.name) || "", ocr: keepOcr, ocrVer: keepVer } });
     return;
   }
   const { error } = await sb.from("kv").upsert(v);
@@ -398,12 +408,118 @@ function tokEq(a, b){
    builds a per-line fingerprint from the account number in the description,
    the invoice-number stem, the GL account, or failing that the description
    wording — so each line gets its own history instead of the vendor's. */
+/* Which words in a description say WHAT the bill is for. Quantities are
+   dropped — a porter billed five days one month and four the next is the
+   same standing item — as are the date the line is stamped with and the
+   boilerplate every line carries. What is left is "day porter", "cleaning
+   supplies", "pest control": the thing itself. */
+const _QSTOP = { one:1, two:1, three:1, four:1, five:1, six:1, seven:1, eight:1, nine:1, ten:1,
+  eleven:1, twelve:1, first:1, second:1, third:1, each:1, qty:1, hrs:1, hours:1, hour:1 };
+function itemTokens(d){
+  const out = [];
+  String(d == null ? "" : d).toLowerCase()
+    .replace(/\b\d+\s*[\/-]\s*\d+\b/g, " ")
+    .split(/[^a-z0-9]+/)
+    .forEach(w => {
+      if (w.length < 3 || /^\d+$/.test(w)) return;
+      if (_DSTOP[w] || _QSTOP[w]) return;
+      if (out.indexOf(w) < 0) out.push(w);
+    });
+  return out;
+}
+/* Account numbers are not always digits: B&W bill against "Account#C000506".
+   Allowing a short letter prefix catches those, and the number is compared
+   with its punctuation stripped so "Acct #C000506" and "Account: C-000506"
+   are one account. */
+function acctOf(r){
+  const d = String(r && r.desc || "");
+  const m = d.match(/(?:acc?t|account|no\.?|#)\s*[:#]?\s*([A-Za-z]{0,3}[-\s]?\d[\d\- ]{3,})/i)
+         || d.match(/\b(\d{3}[\- ]\d{3}[\- ]\d{4})\b/)
+         || d.match(/\b(\d[\d\- ]{8,})\b/);
+  return m ? m[1].replace(/[^A-Za-z0-9]/g, "").toUpperCase() : "";
+}
+/* Are these two lines the same standing item, one month apart? An account
+   number settles it outright. Otherwise the wording does: near-identical
+   wording is the same item, and "7th floor day porter" is NOT "monthly day
+   porter" even though most of the words agree. Comparing whole signature
+   strings could not do this — every ABM line came out as the same string,
+   and a different one each month, so nothing ever matched its own history. */
+function sameItem(a, b){
+  if (!a || !b) return false;
+  const aa = acctOf(a), ab = acctOf(b);
+  if (aa && ab) return aa === ab;
+  const ia = invBase(a.inv), ib = invBase(b.inv);
+  if (ia && ib && ia === ib) return true;
+  const ta = itemTokens(a.desc), tb = itemTokens(b.desc);
+  if (ta.length && tb.length){
+    const set = new Set(tb);
+    const shared = ta.filter(t => set.has(t)).length;
+    return shared / (ta.length + tb.length - shared) >= 0.7;
+  }
+  const ga = vkeyFull(a.gl), gb = vkeyFull(b.gl);
+  return !!(ga && gb && ga === gb);
+}
+/* ---------- does the date make sense? ---------- */
+function parseDateish(v){
+  if (v instanceof Date) return isNaN(v) ? null : v;
+  const t = String(v == null ? "" : v).trim();
+  let m;
+  if ((m = t.match(/^(\d{4})-(\d{1,2})-(\d{1,2})/))) return new Date(+m[1], +m[2] - 1, +m[3]);
+  /* the agings are written month/day/year */
+  if ((m = t.match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{2,4})/))){
+    let y = +m[3]; if (y < 100) y += 2000;
+    return new Date(y, +m[1] - 1, +m[2]);
+  }
+  const d = new Date(t);
+  return isNaN(d) ? null : d;
+}
+function sameDay(a, b){ return !!a && !!b && a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate(); }
+function dmy(d){ return (d.getMonth() + 1) + "/" + d.getDate() + "/" + d.getFullYear(); }
+/* The report's own cut-off. A month given only as 2026-11 runs to the end of
+   November, so nothing inside the month counts as being in the future. */
+function asOfDate(){
+  const p = String(S.M && S.M.period || "");
+  const q = p.split("-");
+  if (q.length >= 3) return new Date(+q[0], +q[1] - 1, +q[2]);
+  if (q.length === 2) return new Date(+q[0], +q[1], 0);
+  return null;
+}
+function pageDates(txt){
+  const out = [], re = /\b(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{2,4})\b/g;
+  let m;
+  while ((m = re.exec(String(txt || "")))){
+    let y = +m[3]; if (y < 100) y += 2000;
+    if (y < 2000 || y > 2100) continue;
+    const d = new Date(y, +m[1] - 1, +m[2]);
+    if (!isNaN(d) && !out.some(x => sameDay(x, d))) out.push(d);
+  }
+  return out;
+}
+/* Two things worth saying about a date: a bill dated after the report has
+   not happened yet, and a date on the aging that is nowhere on the invoice
+   means one of the two was keyed wrong. Neither is read off the page unless
+   the page has been read and the line is actually linked to it. */
+function dateChecks(r){
+  const out = [];
+  const inv = parseDateish(r.date);
+  if (!inv) return out;
+  const asOf = asOfDate();
+  if (asOf && inv > asOf)
+    out.push({ warn: true, t: "Dated " + dmy(inv) + " — after this report's " + dmy(asOf) + " cut-off. Billed before the work was done?" });
+  const pg = (r.pages && r.pages.length) ? r.pages[0] : null;
+  if (pg != null && S.texts && S.texts[pg]){
+    const ds = pageDates(S.texts[pg]);
+    if (ds.length && !ds.some(d => sameDay(d, inv))){
+      const near = ds.slice().sort((a, b) => Math.abs(a - inv) - Math.abs(b - inv)).slice(0, 3).map(dmy);
+      out.push({ warn: true, t: "The aging dates this " + dmy(inv) + ", but that date is not on the invoice page — it shows " + near.join(", ") + "." });
+    }
+  }
+  return out;
+}
 function lineSig(r){
   if (!r) return "";
-  const acct = String(r.desc || "").match(/(?:acc?t|account|no\.?|#)\s*[:#]?\s*(\d[\d\- ]{4,})/i)
-            || String(r.desc || "").match(/\b(\d{3}[\- ]\d{3}[\- ]\d{4})\b/)
-            || String(r.desc || "").match(/\b(\d[\d\- ]{8,})\b/);
-  if (acct) return "a:" + acct[1].replace(/\D/g, "");
+  const acct = acctOf(r);
+  if (acct) return "a:" + acct;
   const b = invBase(r.inv);
   if (b) return "i:" + b;
   const g = vkeyFull(r.gl);
@@ -599,7 +715,8 @@ function parseRows(rows, h, skip, m){
       hst: splitOut ? taxV : null,
       desc: descS,
       gl: glS,
-      status: null, note: "", page: null
+      status: null, note: "", page: null,
+      _row: i                                   // which spreadsheet row this came from
     });
   }
   return out.filter(x => x.vendor);
@@ -637,7 +754,12 @@ function show(scr){
 }
 
 /* ---------- auth ---------- */
+/* Shown in the header. Bumped with any change worth being able to confirm
+   from the page itself, because "am I even running the new version?" cost a
+   round of this otherwise. */
+const BUILD = "v13 · 5 Dec";
 async function boot(){
+  const hb = $("hdrbuild"); if (hb) hb.textContent = BUILD;
   if (location.hash.indexOf("#share=") === 0){ return viewerBoot(location.hash.slice(7)); }
   if (!sb){ show("login"); $("liErr").textContent = "Not connected — reload the page and enter your Supabase URL and key (see setup guide)."; return; }
   const { data: { session } } = await sb.auth.getSession();
@@ -973,13 +1095,25 @@ $("fLatePdf").addEventListener("change", async e => {
 async function handleXlsx(file){
   try{
     const buf = await file.arrayBuffer();
-    const wb = XLSX.read(buf, { cellDates: true });
-    const ws = wb.Sheets[wb.SheetNames[0]];
-    const grid = XLSX.utils.sheet_to_json(ws, { header: 1, raw: true, defval: null });
-    const hdr = detectHeader(grid);
-    if (hdr < 0){ toast("Couldn't find a header row in that spreadsheet."); return; }
+    const wb = XLSX.read(buf, { cellDates: true, cellStyles: true });
+    /* A cash-availability workbook opens on a funding-request memo — To,
+       From, Date, Re — with the payables on a later tab. Reading sheet one
+       and only sheet one found no header there and refused the whole file,
+       which looks like the file itself not being accepted. */
+    let grid = null, hdr = -1, sheet = "";
+    const rank = n => /payable|invoice|ap\b/i.test(n) ? 0 : /aging/i.test(n) ? 1 : /budget|cashform|summary/i.test(n) ? 3 : 2;
+    [...wb.SheetNames].sort((a, b) => rank(a) - rank(b)).some(n => {
+      const g = XLSX.utils.sheet_to_json(wb.Sheets[n], { header: 1, raw: true, defval: null });
+      const h = detectHeader(g);
+      if (h < 0) return false;
+      const m = autoMap(colLabels(g, h).labels);
+      if (m.vendor < 0 || m.amount < 0) return false;    // a table, but not payables
+      grid = g; hdr = h; sheet = n; S.imp.ws = wb.Sheets[n]; return true;
+    });
+    if (hdr < 0){ toast("Couldn't find a payables table in that spreadsheet — no sheet has both a vendor and an amount column."); return; }
+    if (wb.SheetNames.length > 1 && sheet !== wb.SheetNames[0]) toast('Using the "' + sheet + '" sheet of ' + wb.SheetNames.length + ".");
     const { labels, skip } = colLabels(grid, hdr);
-    S.imp.grid = grid; S.imp.hdr = hdr; S.imp.skip = skip; S.imp.labels = labels; S.imp.xlsxName = file.name;
+    S.imp.grid = grid; S.imp.hdr = hdr; S.imp.skip = skip; S.imp.labels = labels; S.imp.xlsxName = file.name + (sheet && sheet !== wb.SheetNames[0] ? " · " + sheet : "");
     const per = detectPeriod(grid, file.name);
     if (per){ $("inPeriod").value = per.length === 7 ? per + "-01" : per; toast("Date detected from the report: " + moLabel(per)); }
     const auto = fixGrossAmount(grid, hdr, skip, autoMap(labels), labels);
@@ -1017,6 +1151,90 @@ function handlePdf(file){
   $("dzP").querySelector("b").textContent = file.name;
 }
 const MAPFIELDS = [["vendor","Vendor name"],["inv","Invoice #"],["date","Invoice date"],["amount","Amount owed — the total WITH tax"],["base","Amount before tax (optional)"],["tax","HST / tax (optional)"],["desc","Description / notes"],["gl","Account / GL (optional)"]];
+/* Reading the highlighting out of the spreadsheet. A month is sometimes sent
+   with rows coloured in — "approved to pay", "on the last report but not
+   approved" — and that is worth knowing while reviewing, but it is a one-off:
+   most months arrive with no colour at all, so none of this shows up unless
+   the file actually has some. */
+const _NEUTRAL = { FFFFFF: 1, "000000": 1, C0C0C0: 1 };
+function cellFill(ws, R, C){
+  const c = ws[XLSX.utils.encode_cell({ r: R, c: C })];
+  const f = c && c.s && (c.s.fgColor || (c.s.fill && c.s.fill.fgColor));
+  const rgb = f && f.rgb;
+  return (rgb && !_NEUTRAL[String(rgb).toUpperCase().slice(-6)]) ? String(rgb).toUpperCase().slice(-6) : "";
+}
+/* The colour a row is marked with: the one covering most of it, so a single
+   coloured cell in a column does not count as the row being flagged. */
+function rowFill(ws, R, nCols){
+  const n = {};
+  for (let C = 0; C < nCols; C++){ const f = cellFill(ws, R, C); if (f) n[f] = (n[f] || 0) + 1; }
+  let best = "", bn = 0;
+  for (const k in n) if (n[k] > bn){ bn = n[k]; best = k; }
+  return bn >= Math.max(3, nCols * 0.4) ? best : "";
+}
+/* Spreadsheets carry their own key above the table: a coloured square with
+   the wording beside it. The square is often a row off from its wording, and
+   which way is not knowable from one square alone — so every square is read
+   together and the alignment chosen that gives each colour its own distinct
+   wording. Guessing per-square gave two colours the same label. */
+function legendMap(ws, grid, hdr, colours){
+  const swatch = [];
+  for (let R = 0; R < Math.min(hdr, 12); R++)
+    for (let C = 0; C < 6; C++){
+      const f = cellFill(ws, R, C);
+      if (f && colours.indexOf(f) >= 0 && !swatch.some(x => x.f === f)) swatch.push({ R, f });
+    }
+  const textAt = R => {
+    const row = grid[R] || [];
+    for (let k = 0; k < 8; k++){ const v = row[k]; if (typeof v === "string" && v.trim().length > 3) return v.trim(); }
+    return "";
+  };
+  let best = {}, bestScore = -1;
+  [-1, 0, 1].forEach(off => {
+    const got = {}, seen = new Set();
+    let score = 0;
+    swatch.forEach(x => {
+      const t = textAt(x.R + off);
+      got[x.f] = t;
+      if (t && !seen.has(t)){ seen.add(t); score++; }
+    });
+    if (score > bestScore){ bestScore = score; best = got; }
+  });
+  return best;
+}
+function scanMarks(){
+  const { ws, grid, hdr, rows } = S.imp;
+  S.imp.marks = {};
+  if (!ws || !rows || !rows.length) return;
+  const nCols = Math.max(...grid.slice(hdr, hdr + 12).map(r => (r || []).length), 1);
+  const found = {};
+  rows.forEach(r => {
+    const f = rowFill(ws, r._row, nCols);
+    r._fill = f;
+    if (f) found[f] = (found[f] || 0) + 1;
+  });
+  const keys = Object.keys(found);
+  const legend = legendMap(ws, grid, hdr, keys);
+  keys.forEach(f => { S.imp.marks[f] = { n: found[f], label: legend[f] || "" }; });
+}
+function markLabelChanged(el){
+  const m = S.imp.marks[el.dataset.c];
+  if (m) m.label = el.value;
+}
+function renderMarks(){
+  const box = $("markbox");
+  if (!box) return;
+  const ks = Object.keys(S.imp.marks || {});
+  if (!ks.length){ box.innerHTML = ""; box.classList.add("hidden"); return; }
+  box.classList.remove("hidden");
+  box.innerHTML = '<h3 style="font-size:14px;margin:14px 0 6px">Highlighted rows</h3>'
+    + '<p class="small muted" style="margin-top:0">This file has colour on some rows. Name what each colour means and it is shown beside those lines while you review. Clear a name to ignore that colour.</p>'
+    + ks.map(c => '<div style="display:flex;align-items:center;gap:8px;margin-bottom:6px">'
+        + '<span style="display:inline-block;width:18px;height:18px;border:1px solid #999;border-radius:3px;background:#' + esc(c) + '"></span>'
+        + '<span class="small muted" style="white-space:nowrap">' + S.imp.marks[c].n + ' row' + (S.imp.marks[c].n > 1 ? 's' : '') + '</span>'
+        + '<input type="text" data-c="' + esc(c) + '" value="' + esc(S.imp.marks[c].label) + '" oninput="markLabelChanged(this)" placeholder="what this colour means" style="flex:1;max-width:380px;height:28px;font-size:13px">'
+        + '</div>').join("");
+}
 function renderMapping(){
   const { labels, map, grid, hdr, skip } = S.imp;
   const opts = i => '<option value="-1">— none —</option>' + labels.map((l, j) => {
@@ -1044,6 +1262,8 @@ function refreshPreview(){
   $("pvtable").innerHTML = '<table><tr><th>Vendor</th><th>Inv #</th><th>Date</th><th style="text-align:right">Amount</th><th>Description</th></tr>'
     + rows.slice(0, 12).map(r => '<tr><td>'+esc(r.vendor)+'</td><td>'+esc(r.inv)+'</td><td>'+esc(r.date)+'</td><td style="text-align:right">$'+fmt(r.amount)+'</td><td class="desc-cell">'+esc(r.desc)+'</td></tr>').join("")
     + (rows.length > 12 ? '<tr><td colspan="5" class="muted">… and '+(rows.length-12)+' more</td></tr>' : '') + '</table>';
+  scanMarks();
+  renderMarks();
   $("mapbox").classList.remove("hidden");
   importValidate();
 }
@@ -1056,6 +1276,11 @@ async function startReview(){
   const id = vkey(building) + "|" + period;
   const existing = await dbGet("months", id);
   if (existing && !confirm(moLabel(period) + " for " + building + " already exists. Replace it? Your saved statuses on it will be lost.")) return;
+  S.imp.rows.forEach(r => {
+    const m = r._fill && S.imp.marks && S.imp.marks[r._fill];
+    if (m && m.label) r.mark = { c: r._fill, t: m.label };
+    delete r._fill; delete r._row;
+  });
   const nFromNames = linkPagesFromFilenames(S.imp.rows, S.imp.pdfParts);
   if (nFromNames) toast("Linked " + nFromNames + " lines to their own invoice PDF by filename.");
   const M = { id, building, period, rows: S.imp.rows, xlsxName: S.imp.xlsxName, summaryPage: (S.imp.summaryPage == null ? null : S.imp.summaryPage), savedAt: Date.now() };
@@ -1241,6 +1466,24 @@ function gridTotal(){
 async function openMonth(id){
   const M = await dbGet("months", id);
   if (!M) return toast("Month not found");
+  /* A change the server never received — the tab was closed, or the
+     connection dropped. Whichever copy is newer wins. */
+  try{
+    const raw = localStorage.getItem(journalKey(id));
+    const d = raw && JSON.parse(raw);
+    /* Not a strict ">": the local copy is written first and the server copy
+       is made from it, so an equal stamp means the same change — and two
+       saves inside one millisecond are ordinary. A tie used to throw the
+       local copy away, taking any unsaved edit with it. A copy is only left
+       behind at all when a save did not get through, so it is discarded only
+       when the server plainly has something newer. */
+    if (d && d.rows && (d.savedAt || 0) >= (M.savedAt || 0)){
+      M.rows = d.rows; M.matchVer = d.matchVer; M.savedAt = d.savedAt;
+      if (d.summaryPage != null) M.summaryPage = d.summaryPage;
+      toast("Restored the changes this computer had not managed to save yet.");
+      dbPut("months", M).then(() => { try{ localStorage.removeItem(journalKey(id)); }catch(e){} }).catch(() => {});
+    } else if (d){ localStorage.removeItem(journalKey(id)); }
+  } catch(e){ /* nothing usable stored */ }
   S.M = M; S.sel = 0; S.filter = "all";
   M.rows.forEach(r => { if (!r.pages) r.pages = (r.page != null ? [r.page] : []); });
   document.querySelectorAll(".chip").forEach(c => c.classList.toggle("on", c.dataset.f === "all"));
@@ -1315,7 +1558,7 @@ function renderTable(){
     const dupe = dupeMsgs(r, i);
     const noteCls = r.status === "question" ? "note-q" : "note-h";
     return '<tr class="'+(r.status ? "st-"+r.status : "")+(i === S.sel ? " sel" : "")+'" onclick="selectRow('+i+')">'
-      + '<td>'+esc(r.vendor)+(dupe.length ? ' <span title="'+esc(dupe[0])+'" style="color:var(--red)">⧉</span>' : "")+((r.pages && r.pages.length > 1) ? ' <span title="This line has '+r.pages.length+' backup pages" style="font-size:10.5px;color:var(--tx2);background:#efede6;border-radius:8px;padding:0 6px;white-space:nowrap">📎'+r.pages.length+'</span>' : '')+'</td>'
+      + '<td>'+(r.mark ? '<span title="'+esc(r.mark.t)+'" style="display:inline-block;width:9px;height:9px;border-radius:50%;border:1px solid rgba(0,0,0,.35);background:#'+esc(r.mark.c)+';margin-right:5px;vertical-align:middle"></span>' : '')+esc(r.vendor)+(dupe.length ? ' <span title="'+esc(dupe[0])+'" style="color:var(--red)">⧉</span>' : "")+((r.pages && r.pages.length > 1) ? ' <span title="This line has '+r.pages.length+' backup pages" style="font-size:10.5px;color:var(--tx2);background:#efede6;border-radius:8px;padding:0 6px;white-space:nowrap">📎'+r.pages.length+'</span>' : '')+'</td>'
       + '<td class="rowmeta">'+esc(r.inv)+'</td><td class="rowmeta">'+esc(r.date)+'</td>'
       + '<td style="text-align:right;font-weight:500;white-space:nowrap">$'+fmt(r.amount)+tag+'</td>'
       + '<td class="desc-cell rowmeta" title="'+esc(r.desc)+'">'+esc(r.desc)+'</td>'
@@ -1376,12 +1619,11 @@ function selectRow(i){
          line's own position is the best guess available. */
       if (g == null && !S.M.rows.some(x => x.pages && x.pages.length)) g = i;
       if (g != null && g >= 0 && g < (S.pdfPages || 0)) S.pdfGuess = g;
-      /* Follow the guess rather than sitting on whatever page was showing.
-         Landing near the right invoice and saying so beats leaving the
-         reviewer on page 1 of a 58-invoice package with no way forward. */
-      if (S.pdfGuess != null && S.pdfGuess + 1 !== S.pdfPageNum){
-        S.pdfPageNum = S.pdfGuess + 1; renderPdf();
-      }
+      /* Do NOT move the view to the guess. Following it meant every click on
+         an unmatched line landed on a page near the right one but not it,
+         which reads as the app sending you somewhere random on every click
+         and is worse than not moving at all. The guess is offered as a
+         button instead, so going there is a decision, not a surprise. */
     } else if (pg + 1 !== S.pdfPageNum){
       S.pdfPageNum = pg + 1; renderPdf();
     }
@@ -1397,7 +1639,8 @@ function renderRight(){
     + '<div><b>'+esc(r.vendor)+'</b><div class="rowmeta">'+esc([r.inv && ("#" + r.inv), r.date, r.gl].filter(Boolean).join(" · "))+'</div></div>'
     + '<div style="text-align:right"><div style="font-size:20px;font-weight:600;white-space:nowrap">$'+fmt(r.amount)+'</div>'
     + (r.base != null ? '<div class="rowmeta" style="white-space:nowrap">$'+fmt(r.base)+(r.hst != null ? ' + $'+fmt(r.hst)+' tax' : '')+'</div>' : '') + '</div></div>'
-    + (r.desc ? '<div style="margin-top:8px;background:#fdf9ec;border:1px solid #ead9a8;border-radius:6px;padding:8px 11px;font-size:14px;line-height:1.55;color:#3d3005"><span style="font-size:11px;font-weight:600;color:#8a6d1a;letter-spacing:.03em;display:block;margin-bottom:2px">WHAT THIS IS FOR</span>'+esc(r.desc)+'</div>' : "");
+    + (r.desc ? '<div style="margin-top:8px;background:#fdf9ec;border:1px solid #ead9a8;border-radius:6px;padding:8px 11px;font-size:14px;line-height:1.55;color:#3d3005"><span style="font-size:11px;font-weight:600;color:#8a6d1a;letter-spacing:.03em;display:block;margin-bottom:2px">WHAT THIS IS FOR</span>'+esc(r.desc)+'</div>' : "")
+    + (r.mark ? '<div style="margin-top:8px;display:flex;align-items:center;gap:7px;font-size:13px"><span style="display:inline-block;width:14px;height:14px;border-radius:3px;border:1px solid rgba(0,0,0,.35);background:#'+esc(r.mark.c)+'"></span><b>'+esc(r.mark.t)+'</b> <span class="muted small">— marked on the spreadsheet</span></div>' : "");
   S._histRefs = [];
   const cells = [];
   const seenH = new Set();
@@ -1425,12 +1668,11 @@ function renderRight(){
   const sibs = S.M.rows.filter(x => sameVendor(x.vendor, r.vendor));
   let splitNote = "", splitAll = past.length;
   if (sibs.length > 1 && past.length && !S.histAll){
-    const mySig = lineSig(r);
-    const sigHits = mySig ? past.filter(pi => lineSig(pi.x) === mySig) : [];
-    const otherSigs = sibs.filter(x => x !== r).map(lineSig);
-    if (sigHits.length && mySig && otherSigs.indexOf(mySig) < 0){
+    const sigHits = past.filter(pi => sameItem(r, pi.x));
+    const clash = sibs.some(x => x !== r && sameItem(r, x));
+    if (sigHits.length && !clash){
       past = sigHits;
-      splitNote = "matched to this account";
+      splitNote = "same item in earlier months";
     } else {
       const mine = sibs.indexOf(r);
       const near = past.filter(pi => {
@@ -1511,7 +1753,8 @@ function renderRight(){
   $("hist").innerHTML = head + '<div class="histstrip">'+shown.join("")+'</div>';
   renderJob(r);
   const dupe = dupeMsgs(r, S.sel);
-  $("dupebox").innerHTML = dupe.map(m => {
+  $("dupebox").innerHTML = dateChecks(r).map(d => '<div class="warn">🗓 '+esc(d.t)+'</div>').join("")
+    + dupe.map(m => {
     const info = /you marked|Also on/i.test(m) && !/twice/i.test(m);
     return '<div class="'+(info ? "info" : "warn")+'">'+(info ? "ℹ️ " : "⚠️ ")+esc(m)+'</div>';
   }).join("");
@@ -1523,15 +1766,23 @@ function renderRight(){
 }
 function renderPgLinks(){
   updatePop();
+  const r = S.M && S.M.rows[S.sel];
+  if (S.pdf){
+    const on = r && r.pages && r.pages.includes(S.pdfPageNum - 1);
+    $("pglabel").innerHTML = S.pdfPageNum + " / " + S.pdfPages + (on ? ' <span style="color:var(--green)">📎</span>' : "");
+  }
   const pl = $("pglinks");
   if (!pl) return;
-  const r = S.M && S.M.rows[S.sel];
   if (!r || !S.pdf){ pl.innerHTML = ""; return; }
   const ps = r.pages || [];
   if (!ps.length){
-    let msg = '📎 <b>Guessing page ' + S.pdfPageNum + '</b> for this line — not linked yet. If it is the right invoice, click <b>📎 Link page to row</b> and it is remembered. If not, flip with ◀ ▶ and link it there.';
-    if (S.ocrRunning) msg = '<span style="color:var(--blue)">⏳ Still reading the backup PDF (progress below) — pages will link themselves when it finishes. Guessing meanwhile.</span>';
-    else if (!S.hasOcr) msg += ' <button style="padding:1px 9px;font-size:12px" onclick="runOcr()">✨ Read the PDF and link them all</button>';
+    /* Say plainly that nothing matched and stay put, rather than moving the
+       view to a guess and calling it a match. */
+    let msg = '<b>No page matched this line.</b> Flip with ◀ ▶ to find its invoice and click <b>📎 Link page to row</b> — that is remembered.'
+      + (S.pdfGuess != null ? ' <button style="padding:1px 9px;font-size:12px" onclick="gotoPage(' + S.pdfGuess + ')" title="Backup is usually filed in aging order, so the invoice is often near here">↦ try page ' + (S.pdfGuess + 1) + '</button>' : '')
+      + ' <button style="padding:1px 9px;font-size:12px" onclick="whyNoPage()" title="Show what was searched for and where each part was found">🔍 why?</button>';
+    if (S.ocrRunning) msg = '<span style="color:var(--blue)">⏳ Still reading the backup PDF (progress below) — pages link themselves when it finishes.</span>';
+    else if (!S.hasOcr) msg += ' <button style="padding:1px 9px;font-size:12px" onclick="runOcr(true)">✨ Read the PDF and link them all</button>';
     pl.innerHTML = S.readonly ? "" : msg;
     return;
   }
@@ -1541,6 +1792,59 @@ function renderPgLinks(){
     + (ps.length > 1 ? (pos >= 0 ? ' — viewing ' + (pos + 1) + ' of ' + ps.length : ' — click to view each') : '')
     + ': ' + ps.map((p, j) => '<button style="padding:1px 9px;font-size:12px;margin-right:4px;' + (p === cur ? 'border-color:var(--blue);color:var(--blue);font-weight:600;background:var(--blue-bg);' : '') + '" onclick="gotoPage(' + p + ')" title="Go to PDF page ' + (p + 1) + '">' + (j + 1) + '</button>').join("")
     + (S.readonly ? "" : ' <button style="padding:1px 9px;font-size:12px" onclick="clearPageLinks()" title="Forget these pages for this line and go back to guessing">✕ wrong page</button>');
+}
+/* What the matcher looked for on this line and where each part turned up.
+   Guessing at why a page did not match from the outside is hopeless — this
+   reads the same text the matcher reads and shows it. */
+function whyNoPage(){
+  const r = S.M && S.M.rows[S.sel];
+  const t = S.texts;
+  if (!r) return;
+  if (!t || !t.length){
+    $("pglinks").innerHTML = '<div style="background:var(--blue-bg);border:1px solid #c3d8ee;border-radius:6px;padding:8px 11px;font-size:12.5px">'
+      + '<b>The backup PDF has not been read yet on this build.</b><div style="margin-top:4px">'
+      + (S.ocrRunning ? 'It is being read right now — the progress line is below. Try again when it finishes.'
+                      : 'Press <b>✨ Auto-match pages</b> to read it, then press why? again.')
+      + '</div><div style="margin-top:5px"><a href="#" onclick="renderPgLinks();return false">close</a></div></div>';
+    return;
+  }
+  const nd = rowNeedles(r);
+  const sp = t.map(x => " " + (x || "").toLowerCase().replace(/[^0-9a-z]+/g, " ").trim() + " ");
+  const st = t.map(x => " " + String(x || "").toLowerCase().split(/\s+/)
+    .map(w => w.replace(/[^a-z0-9]/g, "")).filter(Boolean).join(" ") + " ");
+  const nm = t.map(x => " " + (x || "").replace(/,/g, "").replace(/[^0-9.]+/g, " ").trim() + " ");
+  const pgs = n => n.length ? n.map(q => '<button style="padding:0 7px;font-size:12px;margin-right:3px" onclick="gotoPage(' + q + ')">' + (q + 1) + '</button>').join("") : '<span style="color:var(--red)">not on any page</span>';
+  const find = list => { const o = []; for (let q = 0; q < sp.length; q++) if (q !== S.M.summaryPage && list.some(x => sp[q].indexOf(" " + x + " ") >= 0 || st[q].indexOf(" " + x + " ") >= 0)) o.push(q); return o; };
+  const invAll = nd.inv.concat(nd.invAlt);
+  const pwAll = t.map(pageWords);
+  const dfm = new Map();
+  pwAll.forEach(w => w.forEach(x => dfm.set(x, (dfm.get(x) || 0) + 1)));
+  const wg = w => (t.length >= 5 && (dfm.get(w) || 0) / t.length > 0.6) ? 0.15 : 1;
+  const vHits = [], dHits = [];
+  for (let q = 0; q < t.length; q++){
+    if (q === S.M.summaryPage) continue;
+    if (vendorHit(nd.vt, pwAll[q]) >= 0.8) vHits.push(q);
+    let m = 0; nd.dt.forEach(w => { if (pwAll[q].has(w)) m += wg(w); });
+    if (m >= 0.9) dHits.push(q);
+  }
+  const aHits = [];
+  for (let q = 0; q < nm.length; q++) if (q !== S.M.summaryPage && nm[q].indexOf(" " + nd.amt + " ") >= 0) aHits.push(q);
+  const blank = t.filter(x => !x || x.replace(/[^a-z0-9]/gi, "").length < 24).length;
+  const row = (lab, what, hits) => '<tr><td style="padding:2px 8px 2px 0;white-space:nowrap">' + lab + '</td>'
+    + '<td style="padding:2px 8px 2px 0;font-family:monospace;font-size:11.5px">' + esc(what) + '</td>'
+    + '<td style="padding:2px 0">' + pgs(hits) + '</td></tr>';
+  $("pglinks").innerHTML =
+    '<div style="background:var(--blue-bg);border:1px solid #c3d8ee;border-radius:6px;padding:8px 11px;font-size:12.5px">'
+    + '<b>What was searched for on this line</b>'
+    + '<table style="margin-top:4px;border-collapse:collapse">'
+    + row("Invoice no.", invAll.length ? invAll.join("  ") : "(none on the aging)", find(invAll))
+    + row("Vendor", nd.vt.join(" ") || "(none)", vHits)
+    + row("What it is for", nd.dt.join(" ") || "(nothing distinctive)", dHits)
+    + row("Amount", nd.amt, aHits)
+    + '</table>'
+    + (blank ? '<div style="margin-top:5px;color:var(--red)">' + blank + ' of ' + t.length + ' pages came back with no readable text — those pages cannot be matched on anything.</div>' : '')
+    + '<div style="margin-top:5px" class="small">A page has to carry at least one of these to be linked. If the invoice is plainly there and none of the three was found, the page did not read — tell me the page number.</div>'
+    + '<div style="margin-top:5px"><a href="#" onclick="renderPgLinks();return false">close</a></div></div>';
 }
 function priorInvoicesHtml(k){
   const items = [];
@@ -1594,19 +1898,42 @@ function applyPrevDecisions(){
   renderTable(); renderRight(); saveSoon();
   toast(n ? "Copied your earlier decisions onto " + n + " carried-over invoice" + (n > 1 ? "s" : "") : "No carried-over invoices with earlier decisions found.");
 }
+/* A change is written to this browser the instant it is made, and to the
+   server a moment later. The local copy is what makes a change survive:
+   saving to the server is a network round trip, and a browser does not wait
+   for one when a tab is closed — so a page you linked and then closed the
+   tab on was simply gone. localStorage.setItem finishes before the tab dies.
+   The copy is cleared as soon as the server has the change, so one is only
+   ever left behind when a save did not get through. */
+function journalKey(id){ return "draft|" + id; }
+function journal(){
+  if (!S.M) return;
+  try{ localStorage.setItem(journalKey(S.M.id), JSON.stringify(S.M)); }
+  catch(e){ /* private mode, or out of room — the server save still runs */ }
+}
 function saveSoon(){
-  if (S.readonly) return;
+  if (S.readonly || !S.M) return;
+  S.M.savedAt = Date.now();
+  journal();
   clearTimeout(S.saveTimer);
   S.saveTimer = setTimeout(saveNow, 400);
 }
 async function saveNow(){
   if (S.readonly) return;
   clearTimeout(S.saveTimer);
-  if (S.M && S.screen === "review"){
-    S.M.savedAt = Date.now();
-    try{ await dbPut("months", S.M); }
-    catch(e){ toast("Couldn't save — check your internet connection. Your last change may not be stored."); }
+  /* Deliberately not conditioned on still being on the review screen. It
+     used to be, so a change made in the last fraction of a second before
+     leaving that screen fired its timer, found the screen had moved on, and
+     dropped the save without a word. */
+  const M = S.M;
+  if (!M) return;
+  M.savedAt = Date.now();
+  journal();
+  try{
+    await dbPut("months", M);
+    try{ localStorage.removeItem(journalKey(M.id)); }catch(e){}
   }
+  catch(e){ toast("Couldn't save to the server — your change is held on this computer and will go up next time you open this month."); }
 }
 
 /* ---------- jobs / projects (contract tracking for contractors) ---------- */
@@ -1809,21 +2136,26 @@ async function loadPdf(id){
     const first = S.M.rows[S.sel];
     if (first && first.pages && first.pages.length) S.pdfPageNum = first.pages[0] + 1;
     pdfFit();
-    S.hasOcr = !!rec.ocr;
-    if (!rec.ocr && !S.ocrAuto[id] && S.M.rows.some(r => !r.pages || !r.pages.length)){
+    const fresh = !!rec.ocr && rec.ocrVer === TEXT_VER;
+    S.hasOcr = fresh; S.texts = fresh ? rec.ocr : null;
+    if (!fresh && !S.ocrAuto[id] && S.M.rows.some(r => !r.pages || !r.pages.length)){
       S.ocrAuto[id] = 1;
       toast("Reading the PDF in the background so pages follow you automatically — keep reviewing meanwhile.");
       runOcr();
-    } else if (rec.ocr){
-      if (S.M.matchVer !== MATCH_VER && !S.readonly){
-        S.M.rows.forEach(r => { if (!r.pageManual && r.pageSrc !== "file"){ r.pages = []; r.page = null; } });
+    } else if (fresh && !S.readonly){
+      /* Fill in the lines that have no page yet. Never clear the ones that
+         do. Bumping the matcher version used to wipe every automatic link in
+         the package and rebuild it from scratch on open, so a month that had
+         been matched correctly — and checked by hand — could come back worse
+         with no way back to what it had. Rebuilding everything is now only
+         what the Auto-match button does, because that is someone asking for
+         it. */
+      if (S.M.rows.some(r => !r.pages || !r.pages.length)){
         const k = autoMatch(S.M.rows, rec.ocr, S.M.summaryPage);
-        S.M.matchVer = MATCH_VER;
-        saveSoon(); renderTable();
-        toast("Re-linked the invoice pages (" + k + " of " + S.M.rows.length + ") — page matching has been corrected since this package was read.");
-      } else if (S.M.rows.some(r => !r.pages || !r.pages.length)){
-        autoMatch(S.M.rows, rec.ocr, S.M.summaryPage); saveSoon();
+        if (k) toast("Linked " + k + " more line" + (k > 1 ? "s" : "") + " to an invoice page.");
       }
+      S.M.matchVer = MATCH_VER;
+      saveSoon(); renderTable();
     }
   } catch(err){
     toast("Couldn't open the PDF: " + err.message);
@@ -1845,9 +2177,6 @@ async function renderPdf(){
   c.style.width = (vp.width / dpr) + "px";
   c.style.height = (vp.height / dpr) + "px";
   await page.render({ canvasContext: c.getContext("2d"), viewport: vp }).promise;
-  const r = S.M && S.M.rows[S.sel];
-  const linked = r && r.pages && r.pages.includes(S.pdfPageNum - 1);
-  $("pglabel").innerHTML = S.pdfPageNum + " / " + S.pdfPages + (linked ? ' <span style="color:var(--green)">📎</span>' : "");
   renderPgLinks();
 }
 function popOut(){
@@ -1939,39 +2268,79 @@ function gotoPage(p){
   renderPdf();
 }
 
-/* ---------- OCR auto-match ---------- */
-async function runOcr(){
+/* ---------- reading the backup PDF ---------- */
+/* Bumped when the way pages are read changes, so a package whose text was
+   captured the old way is re-read instead of keeping the worse text. */
+const TEXT_VER = 3;
+/* Backup packages are nearly always built from the PDFs vendors emailed, so
+   the words are already in the file and getTextContent() hands them over
+   exactly and instantly. Only pages that come back empty are real scans, and
+   those are the only ones worth OCR. Reading all 60 pages through Tesseract
+   took minutes and still misread the very things the matcher looks for —
+   invoice numbers and amounts, where 0/O, 1/l and 5/S are a coin toss — and a
+   single wrong character means no match at all, which is why a freshly
+   imported package could come back with nothing linked. `prev` is whatever
+   text we captured last time; its pages are reused for the scans so an
+   existing package does not have to sit through OCR a second time. */
+async function pageTexts(prev, onProgress){
+  const out = [];
+  const scans = [];
+  for (let p = 1; p <= S.pdfPages; p++){
+    let t = "";
+    try{
+      const page = await S.pdf.getPage(p);
+      const tc = await page.getTextContent();
+      t = tc.items.map(it => it.str).join(" ").replace(/\s+/g, " ").trim();
+    } catch(e){ t = ""; }
+    /* Keep both readings of the page rather than letting one replace the
+       other. The text layer is exact where it exists and OCR covers the
+       scans, and matching only needs whichever of them carries the invoice
+       number. Swapping in the text layer threw signal away: a scanned page
+       with a thin text layer on it — a stamp, a page number, a fax header —
+       looked readable, so the real OCR text of that page was dropped and
+       every line that depended on it stopped matching. */
+    const had = (prev && prev[p - 1]) || "";
+    if (!had && t.replace(/[^a-z0-9]/gi, "").length < 24) scans.push(p);
+    t = had && had !== t ? (t + " \n " + had) : t;
+    out.push(t);
+    if (onProgress) onProgress("Reading page " + p + " of " + S.pdfPages + "…");
+  }
+  if (!scans.length) return out;
+  if (!window.Tesseract){
+    if (onProgress) onProgress("Loading the text-reading engine for " + scans.length + " scanned page" + (scans.length > 1 ? "s" : "") + "…");
+    await new Promise((res, rej) => {
+      const s = document.createElement("script");
+      s.src = "https://cdnjs.cloudflare.com/ajax/libs/tesseract.js/5.1.0/tesseract.min.js";
+      s.onload = res; s.onerror = () => rej(new Error("couldn't load Tesseract"));
+      document.head.appendChild(s);
+    });
+  }
+  const worker = await Tesseract.createWorker("eng");
+  try{
+    for (let k = 0; k < scans.length; k++){
+      const p = scans[k];
+      if (onProgress) onProgress("Reading scanned page " + p + " (" + (k + 1) + " of " + scans.length + ")… this part is slow, but it is saved afterwards");
+      const page = await S.pdf.getPage(p);
+      const vp = page.getViewport({ scale: 2 });
+      const c = document.createElement("canvas");
+      c.width = vp.width; c.height = vp.height;
+      await page.render({ canvasContext: c.getContext("2d"), viewport: vp }).promise;
+      const { data } = await worker.recognize(c);
+      out[p - 1] = (out[p - 1] ? out[p - 1] + " \n " : "") + (data.text || "");
+    }
+  } finally { await worker.terminate(); }
+  return out;
+}
+async function runOcr(rebuild){
   if (!S.pdf || S.ocrRunning) return;
   S.ocrRunning = true;
-  const rec = await dbGet("pdfs", S.M.id);
-  let texts = rec && rec.ocr;
+  const rec = await dbGet("pdfs", S.M.id).catch(() => null);
+  let texts = rec && rec.ocrVer === TEXT_VER ? rec.ocr : null;
   if (!texts){
     $("btnOcr").disabled = true;
     try{
-      if (!window.Tesseract){
-        $("ocrbar").textContent = "Loading the text-reading engine…";
-        await new Promise((res, rej) => {
-          const s = document.createElement("script");
-          s.src = "https://cdnjs.cloudflare.com/ajax/libs/tesseract.js/5.1.0/tesseract.min.js";
-          s.onload = res; s.onerror = () => rej(new Error("couldn't load Tesseract"));
-          document.head.appendChild(s);
-        });
-      }
-      const worker = await Tesseract.createWorker("eng");
-      texts = [];
-      for (let p = 1; p <= S.pdfPages; p++){
-        $("ocrbar").textContent = "Reading page " + p + " of " + S.pdfPages + "… (first run takes a couple of minutes; it's saved after that)";
-        const page = await S.pdf.getPage(p);
-        const vp = page.getViewport({ scale: 2 });
-        const c = document.createElement("canvas");
-        c.width = vp.width; c.height = vp.height;
-        await page.render({ canvasContext: c.getContext("2d"), viewport: vp }).promise;
-        const { data } = await worker.recognize(c);
-        texts.push(data.text || "");
-      }
-      await worker.terminate();
-      rec.ocr = texts;
-      await dbPut("pdfs", { id: rec.id, name: rec.name, ocr: texts });
+      texts = await pageTexts(rec && rec.ocr, m => { $("ocrbar").textContent = m; });
+      if (rec) await dbPut("pdfs", { id: rec.id, name: rec.name, ocr: texts, ocrVer: TEXT_VER });
     } catch(err){
       $("ocrbar").textContent = "";
       $("btnOcr").disabled = false;
@@ -1979,38 +2348,128 @@ async function runOcr(){
       return toast("Auto-match failed: " + err.message);
     }
   }
-  /* Drop the links this matcher made last time so a re-run can correct them;
-     anything linked by hand stays. */
-  S.M.rows.forEach(r => { if (!r.pageManual && r.pageSrc !== "file"){ r.pages = []; r.page = null; } });
+  S.hasOcr = true; S.texts = texts;
+  /* Only when someone presses Auto-match: drop the links this matcher made
+     last time so the re-run can correct them. Anything linked by hand stays,
+     as does a page taken from an invoice PDF's own filename, and the
+     background read never gets here — it fills gaps only. */
+  if (rebuild) S.M.rows.forEach(r => { if (!r.pageManual && r.pageSrc !== "file"){ r.pages = []; r.page = null; } });
   const n = autoMatch(S.M.rows, texts, S.M.summaryPage);
   S.M.matchVer = MATCH_VER;
   saveSoon(); renderPdf(); renderTable();
   $("ocrbar").textContent = "";
   $("btnOcr").disabled = false;
   S.ocrRunning = false;
-  toast("Matched " + n + " of " + S.M.rows.length + " lines to PDF pages. Use 📎 to fix any that are off.");
+  const tot = S.M.rows.filter(r => r.pages && r.pages.length).length;
+  toast(rebuild
+    ? "Re-matched: " + tot + " of " + S.M.rows.length + " lines now have an invoice page. Use 📎 to fix any that are off."
+    : "Linked " + n + " more line" + (n === 1 ? "" : "s") + " — " + tot + " of " + S.M.rows.length + " lines have an invoice page.");
   selectRow(S.sel);
 }
-/* Pick the page to use out of the pages that matched: one nobody has taken,
-   preferring the first at or after where the last line landed, since backup
-   PDFs run in the same order as the aging. */
+
+/* ---------- matching aging lines to backup pages ---------- */
 /* Bumped whenever autoMatch changes. Links carry the version that made them,
    so a package linked by an older, buggier matcher is rebuilt on open instead
    of keeping wrong pages until someone thinks to press Auto-match. */
-const MATCH_VER = 3;
-function pickPage(hits, claimed, last){
-  const free = hits.filter(p => !claimed.has(p));
-  const fwd = free.filter(p => p >= last);
-  if (fwd.length) return fwd[0];
-  if (free.length) return free[0];
-  return null;
+const MATCH_VER = 9;
+/* The page's words, squashed the same way vendor names are (legal suffixes
+   dropped, "ctr"/"center" both becoming "centre"), so a vendor reads the same
+   on the aging and on its invoice. */
+function pageWords(t){
+  const out = new Set();
+  String(t || "").toLowerCase().split(/[^a-z0-9]+/).forEach(w => {
+    if (w && !_VSTOP[w]) out.add(_VABBR[w] || w);
+  });
+  return out;
 }
+/* How much of the vendor's name is on the page, 0 to 1. The first word has to
+   be there: "Crescent Centre Plumbing" must not count a page whose only word
+   in common is "centre". The first word counts however short it is — dropping
+   it for being under three letters left "TK Elevator" matching in full on any
+   page with the word "elevator", so the TK line landed on an Amazon invoice
+   for elevator supplies. */
+function vendorHit(vt, words){
+  if (!vt.length || !words.size || !words.has(vt[0])) return 0;
+  const sig = vt.filter((t, i) => i === 0 || t.length >= 3);
+  let hit = 0;
+  sig.forEach(t => { if (words.has(t)) hit++; });
+  /* a one- or two-letter name with nothing after it is too thin to link on */
+  if (sig.length === 1 && vt[0].length < 3) return 0.5;
+  return hit / sig.length;
+}
+/* Words from the aging's description that are worth looking for on a page.
+   Dates and the boilerplate every line carries are dropped; what is left is
+   things like "porter", "landscaping", "pest". */
+const _DSTOP = { monthly:1, invoice:1, invoices:1, service:1, services:1, charge:1, charges:1,
+  billing:1, billed:1, period:1, total:1, amount:1, account:1, from:1, this:1, that:1, with:1,
+  per:1, and:1, the:1, for:1, inc:1, llc:1, ltd:1 };
+function descTokens(d){
+  const out = [];
+  String(d == null ? "" : d).toLowerCase()
+    .replace(/\b\d+\s*[\/-]\s*\d+\b/g, " ")
+    .split(/[^a-z0-9]+/)
+    .forEach(w => { if (w.length >= 4 && !_DSTOP[w] && !/^\d+$/.test(w) && out.indexOf(w) < 0) out.push(w); });
+  return out;
+}
+/* Everything about one aging line that might be printed on its invoice.
+   `inv` holds forms of the complete number, `invAlt` the leading piece of a
+   number the aging has stapled something onto — worth less, since it is a
+   guess at where the number stops. */
+function rowNeedles(r){
+  const raw = String(r.inv || "").trim();
+  const iv = normInv(raw);
+  const inv = [], invAlt = [];
+  const add = (arr, v) => {
+    const t = String(v).toLowerCase().replace(/[^a-z0-9]/g, "");
+    if (t.length >= 4 && inv.indexOf(t) < 0 && invAlt.indexOf(t) < 0) arr.push(t);
+  };
+  add(inv, iv);
+  /* Accounting systems pad: "INV-0004821" on the aging prints as "4821".
+     Only where the digits form a single run, though: scraped out of
+     "1JHH-YHW7-1C7G" they give "1717", which nobody printed anywhere and
+     which matches whatever page happens to carry those four digits. */
+  const digits = raw.replace(/\D/g, "");
+  if ((raw.match(/\d+/g) || []).length === 1){
+    add(inv, digits);
+    add(inv, digits.replace(/^0+/, ""));
+  }
+  /* And they staple things on: "148252-09/09/2026" is invoice 148252, billed
+     on the 9th. Squashed whole it is a 14-digit number that appears on no
+     page at all, so without the leading piece the strongest signal a line has
+     is silently lost and it falls back to matching on the amount — which is
+     how a line landed on somebody else's invoice that happened to carry the
+     same figure. Only the leading piece, since the number comes first, and
+     never a bare year, which would match every page in the package. */
+  const parts = raw.split(/[^A-Za-z0-9]+/).filter(Boolean);
+  if (parts.length > 1 && !/^(19|20)\d\d$/.test(parts[0])) add(invAlt, parts[0]);
+  return { iv, inv, invAlt, amt: Math.abs(r.amount).toFixed(2), vt: vtokens(r.vendor), dt: descTokens(r.desc) };
+}
+/* A line and a page are scored on the three things an invoice shows: its
+   number, its total, and whose invoice it is. Matching on the number or the
+   amount alone — all the old matcher could do — fails a building the first
+   time it is imported, because the aging's invoice numbers are truncated by
+   the accounting system and its amounts are open balances that differ from
+   the invoice total wherever anything was part-paid or credited. The vendor
+   name is on every invoice and survives both, so it carries a line the other
+   two drop. MIN is set so a number (6) or an amount (4) still stands on its
+   own, and so does a vendor name that matches in full (5). */
+const MATCH_MIN = 4;
 function autoMatch(rows, texts, skip){
+  const N = texts.length;
   const sq = texts.map(t => (t || "").toLowerCase().replace(/[^0-9a-z.]/g, ""));
   const sp = texts.map(t => " " + (t || "").toLowerCase().replace(/[^0-9a-z]+/g, " ").trim() + " ");
   /* amounts as whole numbers, so 113.07 is not found inside 2113.07 */
   const nm = texts.map(t => " " + (t || "").replace(/,/g, "").replace(/[^0-9.]+/g, " ").trim() + " ");
-  let last = 0, n = 0;
+  const pw = texts.map(pageWords);
+  /* Invoice numbers are printed with separators inside them — "216-6563",
+     "INV-0004821", "#009283". Splitting a page on every non-letter leaves
+     "216" and "6563" as two separate words, so the aging's "216-6563" —
+     squashed to 2166563 to compare — matched nothing at all. Squashing each
+     whitespace-separated chunk instead keeps the number whole, while still
+     comparing whole chunks so it cannot match inside a longer number. */
+  const st = texts.map(t => " " + String(t || "").toLowerCase().split(/\s+/)
+    .map(w => w.replace(/[^a-z0-9]/g, "")).filter(Boolean).join(" ") + " ");
+
   const claimed = new Set();
   const byInv = new Map();
   rows.forEach(r => {
@@ -2019,58 +2478,301 @@ function autoMatch(rows, texts, skip){
     const iv0 = normInv(r.inv);
     if (iv0 && r.pages.length) byInv.set(iv0, r.pages.slice());
   });
-  rows.forEach(r => {
-    if (r.pages.length){ last = r.pages[r.pages.length - 1]; return; }
-    const iv = normInv(r.inv);
-    /* One invoice split across several aging lines (two Amazon lines on one
-       invoice, say) is one piece of backup. Without this the second line finds
-       its page already claimed, falls through to matching on amount, and lands
-       on somebody else's invoice. */
-    if (iv && byInv.has(iv)){
-      r.pages = byInv.get(iv).slice();
-      r.page = r.pages[0];
-      last = r.pages[r.pages.length - 1]; n++;
-      return;
-    }
-    const digits = String(r.inv || "").replace(/\D/g, "");
-    /* Match the invoice number as a whole word. The old code looked for it as
-       a bare substring of the page with every separator stripped, so a short
-       number turned up inside an account number or a total on an unrelated
-       page and the line was linked to somebody else's invoice. */
-    const needles = [];
-    if (iv.length >= 4) needles.push(iv);
-    if (digits.length >= 4 && digits !== iv) needles.push(digits);
-    let hits = [];
-    if (needles.length){
-      for (let q = 0; q < sp.length; q++){
-        if (q === skip) continue;
-        if (needles.some(nd => sp[q].indexOf(" " + nd + " ") >= 0)) hits.push(q);
-      }
-      if (!hits.length && iv.length >= 6){           // long numbers only, as a fallback
-        for (let q = 0; q < sq.length; q++){ if (q !== skip && sq[q].includes(iv)) hits.push(q); }
-      }
-    }
-    let chosen = pickPage(hits, claimed, last);
-    if (chosen == null){
-      const k = Math.abs(r.amount).toFixed(2);
-      hits = [];
-      for (let q = 0; q < nm.length; q++){ if (q !== skip && nm[q].indexOf(" " + k + " ") >= 0) hits.push(q); }
-      chosen = pickPage(hits, claimed, last);
-      if (chosen == null){                           // looser, as a last resort
-        hits = [];
-        for (let q = 0; q < sq.length; q++){ if (q !== skip && sq[q].includes(k)) hits.push(q); }
-        chosen = pickPage(hits, claimed, last);
-      }
-    }
-    if (chosen != null){
-      const pages = [chosen];                        // carry on over a multi-page invoice
-      for (let q = chosen + 1; hits.indexOf(q) >= 0 && !claimed.has(q); q++) pages.push(q);
-      r.pages = pages; r.page = pages[0];
-      pages.forEach(q => claimed.add(q));
-      if (iv) byInv.set(iv, pages.slice());
-      last = pages[pages.length - 1]; n++;
-    }
+
+  let n = 0;
+  /* One invoice split across several aging lines (two Amazon lines on one
+     invoice, say) is one piece of backup. Without this the second line finds
+     its page already claimed, falls through to matching on amount, and lands
+     on somebody else's invoice. Run before scoring so those lines do not take
+     a page of their own, and again at the end to catch the pairs whose first
+     line was the one matched. */
+  const sameAsPrev = (idx, m) => m > 0 && normInv(rows[idx[m]].inv) && normInv(rows[idx[m]].inv) === normInv(rows[idx[m-1]].inv);
+  const shareSplit = () => {
+    rows.forEach(r => {
+      if (r.pages.length) return;
+      const iv = normInv(r.inv);
+      if (iv && byInv.has(iv)){ r.pages = byInv.get(iv).slice(); r.page = r.pages[0]; n++; }
+    });
+  };
+  shareSplit();
+
+  const open = [];
+  rows.forEach((r, i) => { if (!r.pages.length) open.push(i); });
+  const need = new Map();
+  rows.forEach((r, i) => need.set(i, rowNeedles(r)));
+
+  /* Match the invoice number as a whole word. The old code looked for it as
+     a bare substring of the page with every separator stripped, so a short
+     number turned up inside an account number or a total on an unrelated
+     page and the line was linked to somebody else's invoice. */
+  const onPage = (list, q) => list.some(x => sp[q].indexOf(" " + x + " ") >= 0 || st[q].indexOf(" " + x + " ") >= 0);
+  const invHit = (nd, q) => onPage(nd.inv, q);
+
+  /* Pages carrying some line's invoice number: where one invoice ends and the
+     next begins, so a multi-page invoice does not swallow the one after it. */
+  /* Over every line, not just the unlinked ones: a page printing "INVOICE#
+     10000838440" belongs to the line carrying that number whether or not it
+     already has its page, and nothing else may be put there. */
+  const invOwner = new Array(N).fill(-1);
+  rows.forEach((r, i) => {
+    const nd = need.get(i);
+    if (!nd.inv.length) return;
+    for (let q = 0; q < N; q++){ if (q !== skip && invHit(nd, q)) invOwner[q] = invOwner[q] === -1 ? i : -2; }
   });
+  const vendorOwner = new Array(N).fill(-1);
+  rows.forEach((r, i) => {
+    const vt = need.get(i).vt;
+    for (let q = 0; q < N; q++){ if (q !== skip && vendorHit(vt, pw[q]) >= 0.8) vendorOwner[q] = vendorOwner[q] === -1 ? i : -2; }
+  });
+  /* How much of each line's vendor is on each page, worked out up front so a
+     page can also be asked whether it announces somebody else. */
+  /* A word on nearly every page tells the pages apart not at all. Every
+     invoice in this package is addressed to the same building, so "crescent",
+     "centre", "atlanta", "peachtree" are on all of them and are worth
+     nothing; "porter", "pest", "landscaping" appear once and are worth a
+     great deal. Worked out from the package itself rather than a word list,
+     and only where there are enough pages for the count to mean anything. */
+  const df = new Map();
+  pw.forEach(w => w.forEach(x => df.set(x, (df.get(x) || 0) + 1)));
+  const wgt = w => (N >= 5 && (df.get(w) || 0) / N > 0.6) ? 0.15 : 1;
+  /* How much of the line's description is on the page, by weight. The vendor
+     name is often not on its own invoice at all — the name printed largest is
+     usually the building being billed — while the description says what the
+     bill is for, and that is on it. */
+  const descHit = (dt, words) => {
+    if (!dt.length) return 0;
+    let m = 0;
+    dt.forEach(w => { if (words.has(w)) m += wgt(w); });
+    /* Scored on how distinctive what matched is, not on what fraction of the
+       description matched: an aging says "Monthly day porter services. Five-
+       5 days" where the invoice says only DAY PORTER, so asking for half the
+       words back would find nothing. One telling word counts for something,
+       two for as much as this signal is ever worth. */
+    if (m < 0.9) return 0;
+    return Math.min(1, m / 2);
+  };
+  const vhm = open.map(i => {
+    const vt = need.get(i).vt, row = new Float64Array(N);
+    for (let q = 0; q < N; q++) row[q] = vendorHit(vt, pw[q]);
+    return row;
+  });
+  const dhm = open.map(i => {
+    const dt = need.get(i).dt, row = new Float64Array(N);
+    for (let q = 0; q < N; q++) row[q] = descHit(dt, pw[q]);
+    return row;
+  });
+  const named = new Uint8Array(N);
+  vhm.forEach(row => { for (let q = 0; q < N; q++) if (row[q] >= 0.8) named[q] = 1; });
+
+  const scoreAt = (k, i, q) => {
+    if (q === skip || claimed.has(q)) return 0;
+    const nd = need.get(i);
+    const vh = vhm[k][q], dh = dhm[k][q];
+    let s = 0;
+    if (invHit(nd, q)) s += 6;
+    else if (onPage(nd.invAlt, q)) s += 5;                         // a stapled-on number
+    else if (nd.iv.length >= 6 && sq[q].includes(nd.iv)) s += 5;   // long numbers only
+    const amtExact = nm[q].indexOf(" " + nd.amt + " ") >= 0;
+    if (amtExact) s += 4;
+    else if (sq[q].includes(nd.amt)) s += 2;                       // looser, as a nudge
+    /* An amount on its own is the weakest thing we match on — aging amounts
+       are open balances, and in a package of sixty invoices two totals
+       colliding is ordinary. So it is not enough on a page that plainly
+       belongs to someone else: one that names another line's vendor in full,
+       or carries another line's invoice number. Those lines stay unlinked and
+       fall to the "guessing page N" prompt, which is honest, rather than
+       opening the wrong vendor's bill. */
+    if (!s || (!vh && !dh && s <= 4)){
+      if (named[q] && !vh && !dh) return 0;
+      if (invOwner[q] !== -1 && invOwner[q] !== i) return 0;
+    }
+    return s + vh * 5 + dh * 4;
+  };
+
+  /* Which line each page looks most like, so no line walks off with a page
+     another line matches better. */
+  const cand = new Map();
+  const top = new Array(N).fill(0), topRow = new Array(N).fill(-1), tied = new Array(N).fill(false);
+  open.forEach((i, k) => {
+    const list = [];
+    for (let q = 0; q < N; q++){
+      const s = scoreAt(k, i, q);
+      if (s < MATCH_MIN) continue;
+      list.push({ p: q, s });
+      if (s > top[q]){ top[q] = s; topRow[q] = i; tied[q] = false; }
+      else if (s === top[q]) tied[q] = true;
+    }
+    list.sort((a, b) => b.s - a.s || a.p - b.p);
+    cand.set(i, list);
+  });
+
+  /* The alignment has already weighed this line against every other; assign
+     what it decided rather than putting the run back through take()'s
+     tie-breaking, which is there for the unordered fallback below. */
+  const assign = (i, pages) => {
+    const r = rows[i];
+    r.pages = pages.slice(); r.page = pages[0];
+    pages.forEach(q => claimed.add(q));
+    const iv = normInv(r.inv);
+    if (iv) byInv.set(iv, pages.slice());
+    n++;
+  };
+  const take = (i, p, list) => {
+    const r = rows[i];
+    const scored = new Set(list.map(c => c.p));
+    const pages = [p];
+    /* carry on over a multi-page invoice, but stop at the next one */
+    for (let q = p + 1; q < N && pages.length < 12; q++){
+      if (claimed.has(q) || q === skip || !scored.has(q)) break;
+      if (invOwner[q] !== -1 && invOwner[q] !== i) break;
+      if (topRow[q] !== i || tied[q]) break;
+      pages.push(q);
+    }
+    r.pages = pages; r.page = pages[0];
+    pages.forEach(q => claimed.add(q));
+    const iv = normInv(r.inv);
+    if (iv) byInv.set(iv, pages.slice());
+    n++;
+  };
+
+  /* The backup is filed in the same order as the aging — that is how the
+     manager assembles it — and that ordering is worth more than any single
+     piece of text on a page. It says line 3's invoice comes after line 2's
+     and before line 4's, which is a fact about every line at once, including
+     the ones whose own page reads badly. Matching each line independently
+     threw all of it away, so a line could land forty pages from where its
+     neighbours sat. Lines are now aligned to pages in order: the run of
+     pages each line takes must start after the previous line's, and a line
+     may take none (payroll and management recoveries have no invoice) while
+     a page may belong to none (dividers, statements, continuation sheets). */
+  const kOf = new Map(); open.forEach((i, k) => kOf.set(i, k));
+  const SIG = open.map((i, k) => { const v = new Float64Array(N); for (let q = 0; q < N; q++) v[q] = scoreAt(k, i, q); return v; });
+  const sigAt = (i, q) => { const k = kOf.get(i); return k == null ? 0 : SIG[k][q]; };
+
+  /* Costs are set so a page with real evidence is always worth taking, and a
+     page with none is not: skipping a line costs less than claiming a page
+     that says nothing about it. */
+  const TAKE_COST = 0.8, LINE_SKIP = 0.4, PAGE_SKIP = 0.3, MAXK = 6;
+  function alignSeg(idx, lo, hi){
+    const R = idx.length, P = hi - lo + 1;
+    if (R <= 0 || P <= 0) return new Array(Math.max(R, 0)).fill(null);
+    const NEG = -1e9;
+    const best = [], back = [];
+    for (let i = 0; i <= R; i++){ best.push(new Float64Array(P + 1).fill(NEG)); back.push(new Array(P + 1).fill(null)); }
+    for (let p = 0; p <= P; p++) best[R][p] = -PAGE_SKIP * (P - p);
+    for (let i = R - 1; i >= 0; i--){
+      for (let p = P; p >= 0; p--){
+        let bs = best[i + 1][p] - LINE_SKIP, bk = { k: 0, np: p };   // this line has no backup
+        if (p < P){
+          const alt = best[i][p + 1] - PAGE_SKIP;                    // this page belongs to no line
+          if (alt > bs){ bs = alt; bk = { k: -1, np: p + 1 }; }
+          let run = 0;
+          const lead = sigAt(idx[i], lo + p);
+          for (let k = 1; k <= MAXK && p + k <= P; k++){
+            const sv = sigAt(idx[i], lo + p + k - 1);
+            /* An invoice opens with its invoice page; the sheets behind it
+               say less, not more. A page carrying more evidence than the one
+               the run started on is the next invoice, not a continuation of
+               this one — without this the arithmetic ties and a line can be
+               given a run that starts on somebody's terms-and-conditions
+               sheet and swallows the invoice after it. */
+            if (k > 1 && sv > lead) break;
+            run += sv - TAKE_COST;
+            const v = run + best[i + 1][p + k];
+            if (v > bs){ bs = v; bk = { k, np: p + k }; }
+          }
+        }
+        best[i][p] = bs; back[i][p] = bk;
+      }
+    }
+    const out = new Array(R).fill(null);
+    let i = 0, p = 0;
+    while (i < R && p <= P){
+      const b = back[i][p];
+      if (!b) break;
+      if (b.k === -1){ p = b.np; continue; }
+      if (b.k > 0){ const pg = []; for (let j = 0; j < b.k; j++) pg.push(lo + p + j); out[i] = pg; }
+      p = b.np; i++;
+    }
+    return out;
+  }
+
+  /* Lines already linked — by hand, or on an earlier run — are fixed points
+     the alignment works between, so a correction made by hand pins every
+     line after it as well. */
+  const segs = [];
+  let run = null;
+  rows.forEach((r, i) => {
+    if (r.pages.length){ if (run){ segs.push(run); run = null; } }
+    else { if (!run) run = []; run.push(i); }
+  });
+  if (run) segs.push(run);
+  const pageBefore = i => { for (let j = i - 1; j >= 0; j--) if (rows[j].pages.length) return rows[j].pages[rows[j].pages.length - 1]; return -1; };
+  const pageAfter  = i => { for (let j = i + 1; j < rows.length; j++) if (rows[j].pages.length) return rows[j].pages[0]; return N; };
+
+  segs.forEach(idx => {
+    const lo = pageBefore(idx[0]) + 1, hi = pageAfter(idx[idx.length - 1]) - 1;
+    const got = alignSeg(idx, lo, hi);
+    /* Keep what the page itself vouches for. */
+    const kept = new Array(idx.length).fill(false);
+    got.forEach((pg, n) => {
+      if (pg && sigAt(idx[n], pg[0]) >= MATCH_MIN){ kept[n] = true; }
+    });
+    /* Then fill the gaps between two of those, but only where the count
+       works out exactly — as many unplaced lines as unclaimed pages between
+       them. That is the manager's ordering doing the work: a line whose own
+       invoice reads badly is still pinned by the ones either side of it.
+       Where the count does not fit, something is missing or doubled and
+       guessing which would be worse than leaving it to be linked by hand. */
+    /* The edges only count as anchors when a real linked line sits beyond
+       them. Otherwise a stretch of aging with no evidence anywhere would be
+       dealt out one line per page just because the counts happened to tie —
+       which is guessing, and guessing is what put a line on the wrong bill
+       in the first place. */
+    const anchors = [{ n: -1, endPage: lo - 1, real: pageBefore(idx[0]) >= 0 }];
+    got.forEach((pg, m) => { if (kept[m]) anchors.push({ n: m, startPage: pg[0], endPage: pg[pg.length - 1], real: true }); });
+    anchors.push({ n: idx.length, startPage: hi + 1, real: pageAfter(idx[idx.length - 1]) < N });
+    for (let a = 0; a + 1 < anchors.length; a++){
+      const A = anchors[a], B = anchors[a + 1];
+      if (!A.real || !B.real) continue;
+      const holes = [];
+      for (let q = A.endPage + 1; q <= B.startPage - 1; q++) if (q !== skip && !claimed.has(q)) holes.push(q);
+      const want = [];
+      for (let m = A.n + 1; m < B.n; m++) if (!kept[m] && !sameAsPrev(idx, m)) want.push(m);
+      /* Filling a gap is the one place a line is given a page the page
+         itself did not vouch for, so it may only be given one that belongs
+         to nobody else: not printing another line's invoice number, not
+         headed with another vendor's name. Without this a line was handed a
+         page merely because the count tied — which put a $29.04 pest-control
+         line on somebody's $1,263.35 invoice, the exact thing this is all
+         supposed to stop. */
+      const free = holes.filter(q => (invOwner[q] === -1 || invOwner[q] === idx[0]) &&
+                                     (vendorOwner[q] === -1));
+      if (holes.length > 0 && holes.length === want.length && free.length === holes.length){
+        want.forEach((m, j) => {
+          if (invOwner[holes[j]] !== -1 && invOwner[holes[j]] !== idx[m]) return;
+          got[m] = [holes[j]]; kept[m] = true;
+        });
+      }
+    }
+    got.forEach((pg, m) => { if (kept[m] && pg) assign(idx[m], pg); });
+  });
+  /* A package that is NOT filed in aging order still gets matched: anything
+     the alignment left behind may take a page it plainly owns — strong
+     evidence, still free, and no other line matching it as well. Order is
+     the better signal wherever it holds, and this costs nothing where it
+     does not. */
+  open.forEach(i => {
+    if (rows[i].pages.length) return;
+    const k = kOf.get(i);
+    let bp = -1, bs = MATCH_MIN - 0.001;
+    for (let q = 0; q < N; q++){
+      if (claimed.has(q) || q === skip) continue;
+      if (SIG[k][q] > bs && topRow[q] === i && !tied[q]){ bs = SIG[k][q]; bp = q; }
+    }
+    if (bp >= 0) take(i, bp, [{ p: bp, s: bs }]);
+  });
+  shareSplit();
   return n;
 }
 
@@ -2180,7 +2882,10 @@ function reviewKeydown(e){
 }
 document.addEventListener("keydown", reviewKeydown);
 window.addEventListener("resize", () => { if (S.screen === "review" && S.pdf) renderPdf(); });
-window.addEventListener("beforeunload", () => { if (S.M) saveNow(); if (S.pop && !S.pop.closed) S.pop.close(); });
+window.addEventListener("beforeunload", () => { if (S.M){ journal(); saveNow(); } if (S.pop && !S.pop.closed) S.pop.close(); });
+/* Closing a laptop or switching apps on a phone often never fires
+   beforeunload at all; this one does. */
+document.addEventListener("visibilitychange", () => { if (document.visibilityState === "hidden" && S.M && !S.readonly){ journal(); saveNow(); } });
 
 boot();
 </script>
