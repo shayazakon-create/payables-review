@@ -95,6 +95,46 @@ kbd{background:#f0efe9;border:1px solid var(--border2);border-radius:4px;padding
 #ocrbar{font-size:12px;color:var(--tx2)}
 .desc-cell{max-width:230px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 @media (max-width:980px){ .split{grid-template-columns:1fr} .rightpane{position:static;max-height:none} }
+
+/* Invoice popped out to a second window: the in-page viewer is dead weight,
+   so drop it and give the space back to the lines and the Approve/Question/
+   Hold card. On a half-screen window the single-column layout used to put
+   that card below the whole table, where it could not be reached without
+   scrolling past every line — the one control you need on every row. */
+body.popped #pglinks, body.popped .pdfctl, body.popped #pdfwrap{display:none!important}
+body.popped .rightpane{max-height:none}
+@media (max-width:1100px){
+  /* Size the panes from what the header actually takes, not a guessed
+     offset: the header wraps to two rows at this width and a fixed
+     subtraction left the page scrolling again. */
+  body.popped{display:flex;flex-direction:column;height:100dvh;overflow:hidden}
+  body.popped header{flex:0 0 auto}
+  body.popped main#scr-review{flex:1 1 auto;min-height:0;display:flex;flex-direction:column;padding-bottom:10px}
+  body.popped .split{display:flex;flex-direction:column;gap:10px;flex:1 1 auto;min-height:0}
+  body.popped .rightpane{order:-1;flex:0 0 auto;position:static;min-height:0}
+  body.popped #leftcol{order:1;flex:1 1 auto;min-height:0;display:flex;flex-direction:column}
+  body.popped #leftcol > div:first-child{flex:0 0 auto}
+  body.popped .leftpane{flex:1 1 auto;min-height:0;max-height:none}
+  /* Keep the card short enough that the lines still get room, and put what
+     you act on - the warnings, then the three buttons, then the note - above
+     the history, so marking a line never needs a scroll. */
+  body.popped .rightpane .card{display:flex;flex-direction:column;max-height:52vh;overflow:auto;padding:10px 12px}
+  body.popped #selhead{order:0} body.popped #dupebox{order:1} body.popped .actions{order:2}
+  body.popped #noteinp{order:3} body.popped #hist{order:4} body.popped #jobbox{order:5}
+  body.popped #hist{border-top:1px solid var(--border);padding-top:8px}
+  /* claw back height so the card's edge does not slice through a control */
+  body.popped #noteinp{height:36px;min-height:36px}
+  body.popped .histcell{padding:3px 9px;min-width:62px}
+  body.popped #selhead > div:last-child{padding:6px 10px}
+}
+/* a narrow window still has to fit its header and its table */
+@media (max-width:860px){
+  header{flex-wrap:wrap;gap:6px 10px;padding:8px 12px}
+  header h1{font-size:15px}
+  main{padding:10px}
+  .desc-cell{max-width:150px}
+  table.rev th:nth-child(6), table.rev td:nth-child(6){display:none}  /* notes: shown in the card */
+}
 body.readonly .actions,body.readonly #noteinp,body.readonly #btnOcr,body.readonly #btnLink,body.readonly #ocrbar{display:none!important}
 </style>
 </head>
@@ -757,7 +797,7 @@ function show(scr){
 /* Shown in the header. Bumped with any change worth being able to confirm
    from the page itself, because "am I even running the new version?" cost a
    round of this otherwise. */
-const BUILD = "v13 · 5 Dec · app.html";
+const BUILD = "v14 · 5 Dec · app.html";
 async function boot(){
   const hb = $("hdrbuild"); if (hb) hb.textContent = BUILD;
   if (location.hash.indexOf("#share=") === 0){ return viewerBoot(location.hash.slice(7)); }
@@ -2182,6 +2222,7 @@ async function renderPdf(){
 function popOut(){
   if (S.pop && !S.pop.closed){
     S.pop.close(); S.pop = null;
+    document.body.classList.remove("popped");
     $("pdfwrap").style.display = "";
     $("btnPop").textContent = "🗗 Second window";
     renderPdf();
@@ -2213,11 +2254,13 @@ function popOut(){
   d.addEventListener("keydown", reviewKeydown);
   w.addEventListener("beforeunload", () => {
     S.pop = null;
+    document.body.classList.remove("popped");
     const pw = $("pdfwrap"); if (pw) pw.style.display = "";
     const bp = $("btnPop"); if (bp) bp.textContent = "🗗 Second window";
     setTimeout(() => { if (S.screen === "review") renderPdf(); }, 100);
   });
   S.pop = w;
+  document.body.classList.add("popped");
   $("pdfwrap").style.display = "none";
   $("btnPop").textContent = "🗕 Bring viewer back";
   renderPdf();
