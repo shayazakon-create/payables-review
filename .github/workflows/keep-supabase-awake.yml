@@ -1,0 +1,62 @@
+# Supabase pauses a free project after about 7 days without activity. The app
+# only talks to the database while someone has it open, so a quiet week is
+# enough to get it paused. This pings it once a day so the clock keeps
+# resetting.
+#
+# The URL and key are read out of index.html rather than copied here, so there
+# is one place to change them. That key is the publishable (anon) key, which is
+# already public in this repository and is safe to use this way as long as
+# row-level security is on.
+#
+# This is a workaround, not a guarantee: the only thing Supabase actually
+# promises is that paid projects are never paused for inactivity.
+
+name: Keep Supabase awake
+
+on:
+  schedule:
+    - cron: "17 11 * * *"   # 11:17 UTC daily; odd minute, since on the hour is congested
+  workflow_dispatch:         # and a "Run workflow" button for an immediate ping
+
+permissions:
+  contents: read
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Ping the database
+        run: |
+          set -euo pipefail
+
+          URL=$(grep -oE 'https://[a-z0-9]+\.supabase\.co' index.html | head -1)
+          KEY=$(grep -oE 'sb_(publishable|secret)_[A-Za-z0-9_-]+|eyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+' index.html | head -1)
+
+          if [ -z "$URL" ] || [ -z "$KEY" ]; then
+            echo "Could not find the Supabase URL or key in index.html." >&2
+            echo "If they moved, update this workflow to match." >&2
+            exit 1
+          fi
+          echo "Pinging $URL"
+
+          code=$(curl -sS --max-time 30 -o /tmp/body -w '%{http_code}' \
+            "$URL/rest/v1/months?select=id&limit=1" \
+            -H "apikey: $KEY" \
+            -H "Authorization: Bearer $KEY") || {
+              echo "The request itself failed - the project may already be paused." >&2
+              exit 1
+            }
+
+          echo "HTTP $code"
+          head -c 300 /tmp/body || true
+          echo
+
+          case "$code" in
+            # 200 is a normal read. 401/403 mean row-level security turned the
+            # anonymous caller away, which is correct and still counts as a
+            # request against the project.
+            200|401|403|404) echo "Project is awake."; exit 0 ;;
+            *) echo "Unexpected status $code - check the project in the Supabase dashboard." >&2; exit 1 ;;
+          esac
