@@ -195,14 +195,15 @@ body.readonly .actions,body.readonly #noteinp,body.readonly #btnOcr,body.readonl
     </div>
     <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:12px">
       <div class="dropzone" id="dzX" onclick="document.getElementById('fX').click()">
-        <b>Aging spreadsheet</b><br><span class="small">click or drop .xlsx here — or drop the whole .zip and I'll sort it out</span>
-        <input type="file" id="fX" accept=".xlsx,.xls,.csv,.zip" class="hidden">
+        <b>The package</b><br><span class="small">the aging .xlsx, a .zip, or one scanned .pdf — either box takes any of them</span>
+        <input type="file" id="fX" accept=".xlsx,.xls,.csv,.zip,.pdf" multiple class="hidden">
       </div>
       <div class="dropzone" id="dzP" onclick="document.getElementById('fP').click()">
-        <b>Invoice backup</b><br><span class="small">click or drop .pdf here — several PDFs or a .zip are fine (optional)</span>
-        <input type="file" id="fP" accept=".pdf,.zip" multiple class="hidden">
+        <b>Invoice backup</b><br><span class="small">the scans — several PDFs or a .zip are fine (optional)</span>
+        <input type="file" id="fP" accept=".pdf,.zip,.xlsx,.xls,.csv" multiple class="hidden">
       </div>
     </div>
+    <div id="impstatus" class="small" style="margin:0 0 10px"></div>
     <p class="small" style="margin:0 0 12px"><a href="#" onclick="pdfOnlyStart();return false" style="color:var(--blue)">Drop the PDF on its own and I read the cheque list off the front of it — click here only if it starts on a later page</a></p>
     <div id="gridbox" class="hidden">
       <h3 style="font-size:14px;margin:14px 0 6px">Lines read from page <span id="gridpg"></span> — check them against the scan</h3>
@@ -797,7 +798,7 @@ function show(scr){
 /* Shown in the header. Bumped with any change worth being able to confirm
    from the page itself, because "am I even running the new version?" cost a
    round of this otherwise. */
-const BUILD = "v15 · 30 Dec · app.html";
+const BUILD = "v16 · 30 Dec · app.html";
 async function boot(){
   const hb = $("hdrbuild"); if (hb) hb.textContent = BUILD;
   if (location.hash.indexOf("#share=") === 0){ return viewerBoot(location.hash.slice(7)); }
@@ -975,7 +976,7 @@ async function goImport(){
   $("dzX").classList.remove("has"); $("dzP").classList.remove("has");
   $("dzX").querySelector("b").textContent = "Aging spreadsheet";
   $("dzP").querySelector("b").textContent = "Invoice backup";
-  $("mapbox").classList.add("hidden"); $("gridbox").classList.add("hidden"); $("btnStart").disabled = true;
+  $("mapbox").classList.add("hidden"); $("gridbox").classList.add("hidden"); $("btnStart").disabled = true; impSay("");
   GR = [];
   S.imp = { grid:null, hdr:-1, skip:1, map:null, rows:[], pdfFile:null, xlsxName:"", summaryPage:null, summaryPages:null, grandTotal:null };
   show("import");
@@ -998,6 +999,11 @@ function bldChanged(){
   $("inBuildingNew").classList.toggle("hidden", $("inBuilding").value !== "__new__");
   if ($("inBuilding").value === "__new__") $("inBuildingNew").focus();
   importValidate();
+}
+function impSay(msg, kind){
+  const el = $("impstatus");
+  if (!el) return;
+  el.innerHTML = msg ? '<span style="color:' + (kind === "bad" ? "var(--red)" : kind === "good" ? "var(--green)" : "var(--tx2)") + '">' + msg + "</span>" : "";
 }
 function importValidate(){
   $("btnStart").disabled = !(S.imp.rows.length && getBuilding() && $("inPeriod").value);
@@ -1041,14 +1047,19 @@ async function handleDropped(files, preferSheet){
     }
     const sheets = list.filter(isSheet).sort((a, b) => natCmp(a.name, b.name));
     const pdfs = list.filter(isPdf).sort((a, b) => natCmp(a.name, b.name));
-    if (!sheets.length && !pdfs.length) return toast("Nothing I can read in there — I need an .xlsx or .pdf.");
+    if (!sheets.length && !pdfs.length){
+      impSay("Nothing I can read in there — I need an .xlsx, a .pdf, or a .zip of them.", "bad");
+      return toast("Nothing I can read in there — I need an .xlsx or .pdf.");
+    }
+    impSay("Got " + [sheets.length ? sheets.length + " spreadsheet" + (sheets.length > 1 ? "s" : "") : "",
+                     pdfs.length ? pdfs.length + " PDF" + (pdfs.length > 1 ? "s" : "") : ""].filter(Boolean).join(" and ") + "…");
     if (pdfs.length) await usePdfs(pdfs);
     if (sheets.length) await handleXlsx(sheets[0]);
     else if (pdfs.length){
       /* One scanned PDF with the cheque list in front of the invoices is the
          whole package. Read it rather than asking for a spreadsheet that does
          not exist, or making someone split the file up by hand first. */
-      toast("No spreadsheet here — reading the cheque list off the PDF. About half a minute.");
+      impSay("No spreadsheet here — reading the cheque list off the front of the PDF. This takes about half a minute per page; the lines appear below when it is done.");
       await readChequeList({});
     }
     if (sheets.length > 1) toast("Found " + sheets.length + " spreadsheets; used " + sheets[0].name + ".");
@@ -1533,14 +1544,13 @@ async function readChequeList(opts){
     const rows = [], pages = [];
     let grand = null, firstText = "";
     for (let pg = first; pg <= Math.min(doc.numPages, first + MAXP - 1); pg++){
-      $("ocrbar").textContent = "Reading the cheque list — page " + pg + "…";
+      impSay("Reading the cheque list — page " + pg + "… (this is the slow part)");
       const { words, text, width } = await ocrPageWords(doc, pg, worker);
       const got = ocrTableRows(words, width);
       if (pg === first){
         firstText = text;
         if (!opts.firstPage && !looksLikeChequeList(text, got)){
-          $("ocrbar").textContent = "";
-          toast("Page 1 doesn't look like the cheque list — use the link below to say which page it starts on.");
+          impSay("Page " + pg + " doesn't look like a cheque list. If the list starts further in, use the link below to say which page.", "bad");
           return 0;
         }
       } else if (!got.length){
@@ -1551,8 +1561,7 @@ async function readChequeList(opts){
       grand = ocrGrandTotal(words);
       if (grand !== null) break;     // the TOTAL row ends the list
     }
-    $("ocrbar").textContent = "";
-    if (!rows.length){ toast("Couldn't find any lines on the cheque list."); return 0; }
+    if (!rows.length){ impSay("Read the page but found no lines on it. Use + Add line below, or the link to point me at the right page.", "bad"); return 0; }
 
     const per = detectPeriodText(firstText);
     if (per) $("inPeriod").value = per.length === 7 ? per + "-01" : per;
@@ -1566,15 +1575,15 @@ async function readChequeList(opts){
     $("gridpg").textContent = pages.map(q => q + 1).join(", ");
     renderGrid();
     const sum = S.imp.rows.reduce((t, r) => t + r.amount, 0);
-    toast("Read " + rows.length + " lines off page" + (pages.length > 1 ? "s " : " ") + pages.map(q => q + 1).join(", ")
-      + (grand === null ? "" : (Math.abs(sum - grand) <= 0.02
-          ? " — they add up to the $" + fmt(grand) + " total on the list."
-          : " — but they come to $" + fmt(sum) + " against the list's $" + fmt(grand) + ", so check them."))
-      + " Fix anything the scan got wrong, then Start review.");
+    const ok = grand !== null && Math.abs(sum - grand) <= 0.02;
+    impSay("Read " + rows.length + " lines off page" + (pages.length > 1 ? "s " : " ") + pages.map(q => q + 1).join(", ")
+      + (grand === null ? ". Check them against the scan, then Start review."
+         : ok ? " — they add up to the $" + fmt(grand) + " total on the list. Check the names, then Start review."
+              : " — but they come to $" + fmt(sum) + " against the list's $" + fmt(grand) + ". Fix the ones that are wrong, then Start review."),
+      grand === null ? "" : (ok ? "good" : "bad"));
     return rows.length;
   } catch(err){
-    $("ocrbar").textContent = "";
-    toast("Couldn't read the cheque list: " + err.message);
+    impSay("Couldn't read the cheque list: " + err.message, "bad");
     return 0;
   } finally { if (worker) try{ await worker.terminate(); } catch(e){} }
 }
