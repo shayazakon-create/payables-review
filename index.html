@@ -203,9 +203,9 @@ body.readonly .actions,body.readonly #noteinp,body.readonly #btnOcr,body.readonl
         <input type="file" id="fP" accept=".pdf,.zip" multiple class="hidden">
       </div>
     </div>
-    <p class="small" style="margin:0 0 12px"><a href="#" onclick="pdfOnlyStart();return false" style="color:var(--blue)">No spreadsheet? If the summary list is a page inside the PDF, click here and I'll read it from there</a></p>
+    <p class="small" style="margin:0 0 12px"><a href="#" onclick="pdfOnlyStart();return false" style="color:var(--blue)">Drop the PDF on its own and I read the cheque list off the front of it — click here only if it starts on a later page</a></p>
     <div id="gridbox" class="hidden">
-      <h3 style="font-size:14px;margin:14px 0 6px">Lines read from page <span id="gridpg"></span> — check them against the page</h3>
+      <h3 style="font-size:14px;margin:14px 0 6px">Lines read from page <span id="gridpg"></span> — check them against the scan</h3>
       <p class="small muted" style="margin-top:0">Reading a scan isn't perfect: fix wording, fill in missing invoice #s, delete junk lines. Fix Amount and HST and the Total fills itself — the Lines total below should match the TOTAL on the page.</p>
       <div class="preview" id="gridtable" style="max-height:340px"></div>
       <div style="display:flex;justify-content:space-between;align-items:center;margin-top:8px">
@@ -797,7 +797,7 @@ function show(scr){
 /* Shown in the header. Bumped with any change worth being able to confirm
    from the page itself, because "am I even running the new version?" cost a
    round of this otherwise. */
-const BUILD = "v14 · 5 Dec";
+const BUILD = "v15 · 30 Dec";
 async function boot(){
   const hb = $("hdrbuild"); if (hb) hb.textContent = BUILD;
   if (location.hash.indexOf("#share=") === 0){ return viewerBoot(location.hash.slice(7)); }
@@ -977,7 +977,7 @@ async function goImport(){
   $("dzP").querySelector("b").textContent = "Invoice backup";
   $("mapbox").classList.add("hidden"); $("gridbox").classList.add("hidden"); $("btnStart").disabled = true;
   GR = [];
-  S.imp = { grid:null, hdr:-1, skip:1, map:null, rows:[], pdfFile:null, xlsxName:"", summaryPage:null };
+  S.imp = { grid:null, hdr:-1, skip:1, map:null, rows:[], pdfFile:null, xlsxName:"", summaryPage:null, summaryPages:null, grandTotal:null };
   show("import");
 }
 ["dzX","dzP"].forEach(id => {
@@ -1044,7 +1044,13 @@ async function handleDropped(files, preferSheet){
     if (!sheets.length && !pdfs.length) return toast("Nothing I can read in there — I need an .xlsx or .pdf.");
     if (pdfs.length) await usePdfs(pdfs);
     if (sheets.length) await handleXlsx(sheets[0]);
-    else if (preferSheet && !sheets.length && pdfs.length) toast("No spreadsheet in there — add the aging, or use the \u201cNo spreadsheet?\u201d link below.");
+    else if (pdfs.length){
+      /* One scanned PDF with the cheque list in front of the invoices is the
+         whole package. Read it rather than asking for a spreadsheet that does
+         not exist, or making someone split the file up by hand first. */
+      toast("No spreadsheet here — reading the cheque list off the PDF. About half a minute.");
+      await readChequeList({});
+    }
     if (sheets.length > 1) toast("Found " + sheets.length + " spreadsheets; used " + sheets[0].name + ".");
   } catch(err){ toast("Couldn't open that: " + err.message); }
 }
@@ -1179,7 +1185,7 @@ async function handleXlsx(file){
        so re-check it against the sheet's own arithmetic. */
     map = fixGrossAmount(grid, hdr, skip, map, labels);
     S.imp.map = map;
-    $("gridbox").classList.add("hidden"); GR = []; S.imp.summaryPage = null;
+    $("gridbox").classList.add("hidden"); GR = []; S.imp.summaryPage = null; S.imp.summaryPages = null; S.imp.grandTotal = null;
     $("dzX").classList.add("has");
     $("dzX").querySelector("b").textContent = file.name;
     renderMapping();
@@ -1323,7 +1329,7 @@ async function startReview(){
   });
   const nFromNames = linkPagesFromFilenames(S.imp.rows, S.imp.pdfParts);
   if (nFromNames) toast("Linked " + nFromNames + " lines to their own invoice PDF by filename.");
-  const M = { id, building, period, rows: S.imp.rows, xlsxName: S.imp.xlsxName, summaryPage: (S.imp.summaryPage == null ? null : S.imp.summaryPage), savedAt: Date.now() };
+  const M = { id, building, period, rows: S.imp.rows, xlsxName: S.imp.xlsxName, summaryPage: (S.imp.summaryPage == null ? null : S.imp.summaryPage), summaryPages: (S.imp.summaryPages || null), savedAt: Date.now() };
   await dbPut("months", M);
   if (S.imp.map) await dbPut("kv", { k: "map|" + vkey(building), v: { map: S.imp.map, labels: S.imp.labels || null } });
   const blds = await allBuildings();
@@ -1375,6 +1381,22 @@ function wordsFromData(data){
   else (data.blocks || []).forEach(b => (b.paragraphs || []).forEach(p => (p.lines || []).forEach(l => (l.words || []).forEach(push))));
   return out;
 }
+/* The "TOTAL" row at the foot of a cheque list: a checksum for the read, and
+   the marker that the list has ended. */
+function ocrGrandTotal(words){
+  const MONEY = /^\$?[\d,]{1,12}\.\d{2}$/;
+  const yc = w => (w.y0 + w.y1) / 2;
+  let best = null;
+  words.filter(w => /^total$/i.test(String(w.t).replace(/[^a-z]/gi, ""))).forEach(t => {
+    const h = (t.y1 - t.y0) || 18;
+    words.forEach(w => {
+      if (!MONEY.test(w.t) || w.x0 <= t.x1 || Math.abs(yc(w) - yc(t)) > h * 1.2) return;
+      const v = toNum(w.t.replace(/^\$/, ""));
+      if (v !== null && (best === null || v > best)) best = v;
+    });
+  });
+  return best;
+}
 function ocrTableRows(words, W){
   const MONEY = /^\$?[\d,]{1,12}\.\d{2}$/;
   const money = words.filter(w => MONEY.test(w.t));
@@ -1407,11 +1429,23 @@ function ocrTableRows(words, W){
   };
   const all = bands.map((b, i) => ({ b, tw: bandWords(i, b) }));
   const descxs = [];
+  /* Where the description column starts. A fixed 4%-of-width gap only finds it
+     on a widely spaced table; on a ruled cheque list the vendor cell ends a few
+     pixels before the next one begins, so nothing was ever wider than the
+     threshold and vendor and description were read as one field - which also
+     cost the invoice number. Take the widest gap on each line instead, judged
+     against that line's own spacing, and use the median across the table. */
   all.forEach(({ tw }) => toLines(tw).forEach(ws => {
-    for (let j = 1; j < ws.length; j++){ if (ws[j].x0 - ws[j-1].x1 > W * 0.04){ descxs.push(ws[j].x0); break; } }
+    if (ws.length < 2) return;
+    const gaps = [];
+    for (let j = 1; j < ws.length; j++) gaps.push({ g: ws[j].x0 - ws[j-1].x1, x: ws[j].x0 });
+    const widest = gaps.reduce((a, b) => (b.g > a.g ? b : a));
+    const typical = med(gaps.map(o => o.g));
+    if (widest.g > Math.max((typical || 0) * 1.6, W * 0.004)) descxs.push(widest.x);
   }));
   const descX = med(descxs) || W * 0.25;
   const out = [];
+  let lastVendor = "";
   all.forEach(({ b, tw }) => {
     const vend = [], desc = [];
     toLines(tw).forEach(ws => ws.forEach(w => { (w.x0 < descX - W * 0.02 ? vend : desc).push(w.t); }));
@@ -1419,11 +1453,31 @@ function ocrTableRows(words, W){
     if ((v + ds).replace(/\W/g, "").length < 3 || /^\W*total\W*$/i.test(v + ds)) return;
     const ms = [...b.items].sort((a, b2) => a.x0 - b2.x0).map(m => toNum(m.t.replace(/^\$/, ""))).filter(x => x !== null);
     if (!ms.length) return;
-    const total = ms[ms.length - 1];
-    const base = ms.length >= 2 ? ms[0] : null;
-    const hst = ms.length >= 3 ? ms[1] : null;
+    /* A cheque list puts net, HST and the line total side by side, and on the
+       last line of a vendor that is paid one cheque for several invoices it
+       adds the cheque total too. Taking the rightmost figure as the line's
+       amount books that cheque total on top of the lines it already covers.
+       Find net + HST = total instead, and ignore anything after it. */
+    let base = null, hst = null, total = ms[ms.length - 1], found = false;
+    for (let i = 0; i + 2 < ms.length; i++){
+      if (Math.abs(ms[i] + ms[i + 1] - ms[i + 2]) <= 0.02){
+        base = ms[i]; hst = ms[i + 1]; total = ms[i + 2]; found = true; break;
+      }
+    }
+    if (!found){
+      total = ms[ms.length - 1];
+      base = ms.length >= 2 ? ms[0] : null;
+      hst = ms.length >= 3 ? ms[1] : null;
+    }
+    if (base != null && Math.abs(base - total) <= 0.005){ base = null; hst = null; }
     const im = ds.match(/invoice\s*[#3:]*\s*([A-Za-z0-9][\w\/-]{2,})/i);
-    out.push({ vendor: v || ds.split(/\s+/).slice(0, 3).join(" "), inv: im ? im[1] : "", date: "", amount: total, base, hst, desc: ds, gl: "", status: null, note: "", page: null });
+    /* A vendor paid one cheque for several invoices has its name only on the
+       first of its lines; the rest carry it forward, as the spreadsheet
+       reader already does. Without this the second line is named after its
+       own description and counts as a different vendor. */
+    if (v) lastVendor = v;
+    const vendor = v || lastVendor || ds.split(/\s+/).slice(0, 3).join(" ");
+    out.push({ vendor: vendor, inv: im ? im[1] : "", date: "", amount: total, base, hst, desc: ds, gl: "", status: null, note: "", page: null });
   });
   return out.filter(r => {
     const others = out.filter(o => o !== r);
@@ -1434,37 +1488,100 @@ function ocrTableRows(words, W){
   });
 }
 /*OCRTABLE-END*/
-async function pdfOnlyStart(){
-  if (!S.imp.pdfFile){ toast("Add the PDF in the right-hand box first — the summary page has to be inside it."); return; }
-  const pg = Math.max(1, parseInt(prompt("Which page of the PDF is the summary list?", "1"), 10) || 1);
-  toast("Reading page " + pg + "… takes about 15 seconds");
+/* Does this page look like the cheque list rather than somebody's invoice? */
+function looksLikeChequeList(text, rows){
+  const t = String(text || "").toLowerCase();
+  if (/cheques?\s*to\s*be\s*written|list\s*of\s*cheques?|payables?\s*(list|summary)|aging/.test(t)) return true;
+  if (/\bbill\s*to\b|\bremit\s*to\b|\bship\s*to\b|\bpurchase\s*order\b|\bstatement\s*of\s*account\b/.test(t)) return false;
+  return rows.length >= 4;          // a column of vendors and amounts
+}
+async function ocrPageWords(doc, pg, worker){
+  const page = await doc.getPage(pg);
+  const vp = page.getViewport({ scale: 3 });
+  const c = document.createElement("canvas");
+  c.width = vp.width; c.height = vp.height;
+  await page.render({ canvasContext: c.getContext("2d"), viewport: vp }).promise;
+  const { data } = await worker.recognize(c, {}, { blocks: true, text: true });
+  return { words: wordsFromData(data), text: data.text || "", width: c.width };
+}
+async function ensureTesseract(){
+  if (window.Tesseract) return;
+  await new Promise((res, rej) => {
+    const s = document.createElement("script");
+    s.src = "https://cdnjs.cloudflare.com/ajax/libs/tesseract.js/5.1.0/tesseract.min.js";
+    s.onload = res; s.onerror = () => rej(new Error("couldn't load the text reader"));
+    document.head.appendChild(s);
+  });
+}
+/* One scanned PDF holds the cheque list on its first page or two and then the
+   invoices behind it. Read the list wherever it ends, rather than asking which
+   single page it is on and stopping there. */
+async function readChequeList(opts){
+  opts = opts || {};
+  if (!S.imp.pdfFile){ toast("Add the PDF first — the cheque list has to be inside it."); return 0; }
+  const MAXP = 8;
+  let worker = null;
   try{
     await ensureWorker();
+    await ensureTesseract();
     const buf = await S.imp.pdfFile.arrayBuffer();
     const doc = await pdfjsLib.getDocument({ data: buf }).promise;
-    if (pg > doc.numPages){ toast("That PDF only has " + doc.numPages + " pages."); return; }
-    const page = await doc.getPage(pg);
-    const vp = page.getViewport({ scale: 3 });
-    const c = document.createElement("canvas");
-    c.width = vp.width; c.height = vp.height;
-    await page.render({ canvasContext: c.getContext("2d"), viewport: vp }).promise;
-    if (!window.Tesseract){
-      await new Promise((res, rej) => { const s = document.createElement("script"); s.src = "https://cdnjs.cloudflare.com/ajax/libs/tesseract.js/5.1.0/tesseract.min.js"; s.onload = res; s.onerror = () => rej(new Error("couldn't load the text reader")); document.head.appendChild(s); });
-    }
-    const worker = await Tesseract.createWorker("eng");
+    const first = Math.max(1, Math.min(opts.firstPage || 1, doc.numPages));
+    worker = await Tesseract.createWorker("eng");
     await worker.setParameters({ tessedit_pageseg_mode: "11", user_defined_dpi: "300" });
-    const { data } = await worker.recognize(c, {}, { blocks: true, text: true });
-    await worker.terminate();
-    const per = detectPeriodText(data.text || "");
+
+    const rows = [], pages = [];
+    let grand = null, firstText = "";
+    for (let pg = first; pg <= Math.min(doc.numPages, first + MAXP - 1); pg++){
+      $("ocrbar").textContent = "Reading the cheque list — page " + pg + "…";
+      const { words, text, width } = await ocrPageWords(doc, pg, worker);
+      const got = ocrTableRows(words, width);
+      if (pg === first){
+        firstText = text;
+        if (!opts.firstPage && !looksLikeChequeList(text, got)){
+          $("ocrbar").textContent = "";
+          toast("Page 1 doesn't look like the cheque list — use the link below to say which page it starts on.");
+          return 0;
+        }
+      } else if (!got.length){
+        break;                       // the list has run out; the invoices start here
+      }
+      rows.push.apply(rows, got);
+      pages.push(pg - 1);
+      grand = ocrGrandTotal(words);
+      if (grand !== null) break;     // the TOTAL row ends the list
+    }
+    $("ocrbar").textContent = "";
+    if (!rows.length){ toast("Couldn't find any lines on the cheque list."); return 0; }
+
+    const per = detectPeriodText(firstText);
     if (per) $("inPeriod").value = per.length === 7 ? per + "-01" : per;
-    GR = ocrTableRows(wordsFromData(data), c.width);
-    S.imp.summaryPage = pg - 1;
-    S.imp.map = null; S.imp.xlsxName = "(read from PDF page " + pg + ")";
+    GR = rows;
+    S.imp.summaryPages = pages;
+    S.imp.summaryPage = pages[0];        // kept for packages saved before this
+    S.imp.grandTotal = grand;
+    S.imp.map = null;
+    S.imp.xlsxName = "(cheque list read from page" + (pages.length > 1 ? "s " + (pages[0]+1) + "–" + (pages[pages.length-1]+1) : " " + (pages[0]+1)) + ")";
     $("mapbox").classList.add("hidden");
-    $("gridpg").textContent = pg;
+    $("gridpg").textContent = pages.map(q => q + 1).join(", ");
     renderGrid();
-    toast(GR.length ? "Found " + GR.length + " lines — check each one against the page." : "Couldn't find amounts on that page — add the lines by hand with + Add line.");
-  } catch(err){ toast("Couldn't read that page: " + err.message); }
+    const sum = S.imp.rows.reduce((t, r) => t + r.amount, 0);
+    toast("Read " + rows.length + " lines off page" + (pages.length > 1 ? "s " : " ") + pages.map(q => q + 1).join(", ")
+      + (grand === null ? "" : (Math.abs(sum - grand) <= 0.02
+          ? " — they add up to the $" + fmt(grand) + " total on the list."
+          : " — but they come to $" + fmt(sum) + " against the list's $" + fmt(grand) + ", so check them."))
+      + " Fix anything the scan got wrong, then Start review.");
+    return rows.length;
+  } catch(err){
+    $("ocrbar").textContent = "";
+    toast("Couldn't read the cheque list: " + err.message);
+    return 0;
+  } finally { if (worker) try{ await worker.terminate(); } catch(e){} }
+}
+async function pdfOnlyStart(){
+  if (!S.imp.pdfFile){ toast("Add the PDF in the right-hand box first — the cheque list has to be inside it."); return; }
+  const pg = Math.max(1, parseInt(prompt("Which page does the cheque list start on?", "1"), 10) || 1);
+  await readChequeList({ firstPage: pg });
 }
 function renderGrid(){
   $("gridbox").classList.remove("hidden");
@@ -1498,7 +1615,13 @@ function gridAddRow(){
 }
 function gridTotal(){
   S.imp.rows = GR.map(r => ({ ...r, amount: toNum(String(r.amount)) })).filter(r => r.vendor && r.amount);
-  $("gridtotal").textContent = "$" + fmt(S.imp.rows.reduce((s, r) => s + r.amount, 0));
+  const sum = S.imp.rows.reduce((s, r) => s + r.amount, 0);
+  const g = S.imp.grandTotal;
+  $("gridtotal").innerHTML = "$" + fmt(sum)
+    + (g == null ? ""
+       : Math.abs(sum - g) <= 0.02
+         ? ' <span style="color:var(--green)">✓ matches the $' + fmt(g) + " TOTAL on the list</span>"
+         : ' <span style="color:var(--red)">— the list says $' + fmt(g) + ", off by $" + fmt(Math.abs(sum - g)) + "</span>");
   importValidate();
 }
 
@@ -1520,6 +1643,7 @@ async function openMonth(id){
     if (d && d.rows && (d.savedAt || 0) >= (M.savedAt || 0)){
       M.rows = d.rows; M.matchVer = d.matchVer; M.savedAt = d.savedAt;
       if (d.summaryPage != null) M.summaryPage = d.summaryPage;
+      if (d.summaryPages) M.summaryPages = d.summaryPages;
       toast("Restored the changes this computer had not managed to save yet.");
       dbPut("months", M).then(() => { try{ localStorage.removeItem(journalKey(id)); }catch(e){} }).catch(() => {});
     } else if (d){ localStorage.removeItem(journalKey(id)); }
@@ -1854,7 +1978,8 @@ function whyNoPage(){
     .map(w => w.replace(/[^a-z0-9]/g, "")).filter(Boolean).join(" ") + " ");
   const nm = t.map(x => " " + (x || "").replace(/,/g, "").replace(/[^0-9.]+/g, " ").trim() + " ");
   const pgs = n => n.length ? n.map(q => '<button style="padding:0 7px;font-size:12px;margin-right:3px" onclick="gotoPage(' + q + ')">' + (q + 1) + '</button>').join("") : '<span style="color:var(--red)">not on any page</span>';
-  const find = list => { const o = []; for (let q = 0; q < sp.length; q++) if (q !== S.M.summaryPage && list.some(x => sp[q].indexOf(" " + x + " ") >= 0 || st[q].indexOf(" " + x + " ") >= 0)) o.push(q); return o; };
+  const sumPgs = summaryPagesOf(S.M);
+  const find = list => { const o = []; for (let q = 0; q < sp.length; q++) if (!sumPgs.has(q) && list.some(x => sp[q].indexOf(" " + x + " ") >= 0 || st[q].indexOf(" " + x + " ") >= 0)) o.push(q); return o; };
   const invAll = nd.inv.concat(nd.invAlt);
   const pwAll = t.map(pageWords);
   const dfm = new Map();
@@ -1862,13 +1987,13 @@ function whyNoPage(){
   const wg = w => (t.length >= 5 && (dfm.get(w) || 0) / t.length > 0.6) ? 0.15 : 1;
   const vHits = [], dHits = [];
   for (let q = 0; q < t.length; q++){
-    if (q === S.M.summaryPage) continue;
+    if (sumPgs.has(q)) continue;
     if (vendorHit(nd.vt, pwAll[q]) >= 0.8) vHits.push(q);
     let m = 0; nd.dt.forEach(w => { if (pwAll[q].has(w)) m += wg(w); });
     if (m >= 0.9) dHits.push(q);
   }
   const aHits = [];
-  for (let q = 0; q < nm.length; q++) if (q !== S.M.summaryPage && nm[q].indexOf(" " + nd.amt + " ") >= 0) aHits.push(q);
+  for (let q = 0; q < nm.length; q++) if (!sumPgs.has(q) && nm[q].indexOf(" " + nd.amt + " ") >= 0) aHits.push(q);
   const blank = t.filter(x => !x || x.replace(/[^a-z0-9]/gi, "").length < 24).length;
   const row = (lab, what, hits) => '<tr><td style="padding:2px 8px 2px 0;white-space:nowrap">' + lab + '</td>'
     + '<td style="padding:2px 8px 2px 0;font-family:monospace;font-size:11.5px">' + esc(what) + '</td>'
@@ -2191,7 +2316,7 @@ async function loadPdf(id){
          what the Auto-match button does, because that is someone asking for
          it. */
       if (S.M.rows.some(r => !r.pages || !r.pages.length)){
-        const k = autoMatch(S.M.rows, rec.ocr, S.M.summaryPage);
+        const k = autoMatch(S.M.rows, rec.ocr, summaryPagesOf(S.M));
         if (k) toast("Linked " + k + " more line" + (k > 1 ? "s" : "") + " to an invoice page.");
       }
       S.M.matchVer = MATCH_VER;
@@ -2397,7 +2522,7 @@ async function runOcr(rebuild){
      as does a page taken from an invoice PDF's own filename, and the
      background read never gets here — it fills gaps only. */
   if (rebuild) S.M.rows.forEach(r => { if (!r.pageManual && r.pageSrc !== "file"){ r.pages = []; r.page = null; } });
-  const n = autoMatch(S.M.rows, texts, S.M.summaryPage);
+  const n = autoMatch(S.M.rows, texts, summaryPagesOf(S.M));
   S.M.matchVer = MATCH_VER;
   saveSoon(); renderPdf(); renderTable();
   $("ocrbar").textContent = "";
@@ -2497,7 +2622,24 @@ function rowNeedles(r){
    two drop. MIN is set so a number (6) or an amount (4) still stands on its
    own, and so does a vendor name that matches in full (5). */
 const MATCH_MIN = 4;
-function autoMatch(rows, texts, skip){
+/* Which pages are the cheque list itself, and so never a line's invoice.
+   Accepts one page (older packages) or the whole run. */
+function skipSet(skip){
+  const out = new Set();
+  if (skip == null) return out;
+  if (typeof skip === "number"){ out.add(skip); return out; }
+  if (skip instanceof Set) return skip;
+  if (Array.isArray(skip)) skip.forEach(q => { if (q != null) out.add(q); });
+  return out;
+}
+function summaryPagesOf(M){
+  if (!M) return new Set();
+  if (M.summaryPages && M.summaryPages.length) return skipSet(M.summaryPages);
+  return skipSet(M.summaryPage);
+}
+function autoMatch(rows, texts, skipIn){
+  const skipPages = skipSet(skipIn);
+  const isSkip = q => skipPages.has(q);
   const N = texts.length;
   const sq = texts.map(t => (t || "").toLowerCase().replace(/[^0-9a-z.]/g, ""));
   const sp = texts.map(t => " " + (t || "").toLowerCase().replace(/[^0-9a-z]+/g, " ").trim() + " ");
@@ -2560,12 +2702,12 @@ function autoMatch(rows, texts, skip){
   rows.forEach((r, i) => {
     const nd = need.get(i);
     if (!nd.inv.length) return;
-    for (let q = 0; q < N; q++){ if (q !== skip && invHit(nd, q)) invOwner[q] = invOwner[q] === -1 ? i : -2; }
+    for (let q = 0; q < N; q++){ if (!isSkip(q) && invHit(nd, q)) invOwner[q] = invOwner[q] === -1 ? i : -2; }
   });
   const vendorOwner = new Array(N).fill(-1);
   rows.forEach((r, i) => {
     const vt = need.get(i).vt;
-    for (let q = 0; q < N; q++){ if (q !== skip && vendorHit(vt, pw[q]) >= 0.8) vendorOwner[q] = vendorOwner[q] === -1 ? i : -2; }
+    for (let q = 0; q < N; q++){ if (!isSkip(q) && vendorHit(vt, pw[q]) >= 0.8) vendorOwner[q] = vendorOwner[q] === -1 ? i : -2; }
   });
   /* How much of each line's vendor is on each page, worked out up front so a
      page can also be asked whether it announces somebody else. */
@@ -2608,7 +2750,7 @@ function autoMatch(rows, texts, skip){
   vhm.forEach(row => { for (let q = 0; q < N; q++) if (row[q] >= 0.8) named[q] = 1; });
 
   const scoreAt = (k, i, q) => {
-    if (q === skip || claimed.has(q)) return 0;
+    if (isSkip(q) || claimed.has(q)) return 0;
     const nd = need.get(i);
     const vh = vhm[k][q], dh = dhm[k][q];
     let s = 0;
@@ -2666,7 +2808,7 @@ function autoMatch(rows, texts, skip){
     const pages = [p];
     /* carry on over a multi-page invoice, but stop at the next one */
     for (let q = p + 1; q < N && pages.length < 12; q++){
-      if (claimed.has(q) || q === skip || !scored.has(q)) break;
+      if (claimed.has(q) || isSkip(q) || !scored.has(q)) break;
       if (invOwner[q] !== -1 && invOwner[q] !== i) break;
       if (topRow[q] !== i || tied[q]) break;
       pages.push(q);
@@ -2779,7 +2921,7 @@ function autoMatch(rows, texts, skip){
       const A = anchors[a], B = anchors[a + 1];
       if (!A.real || !B.real) continue;
       const holes = [];
-      for (let q = A.endPage + 1; q <= B.startPage - 1; q++) if (q !== skip && !claimed.has(q)) holes.push(q);
+      for (let q = A.endPage + 1; q <= B.startPage - 1; q++) if (!isSkip(q) && !claimed.has(q)) holes.push(q);
       const want = [];
       for (let m = A.n + 1; m < B.n; m++) if (!kept[m] && !sameAsPrev(idx, m)) want.push(m);
       /* Filling a gap is the one place a line is given a page the page
@@ -2810,7 +2952,7 @@ function autoMatch(rows, texts, skip){
     const k = kOf.get(i);
     let bp = -1, bs = MATCH_MIN - 0.001;
     for (let q = 0; q < N; q++){
-      if (claimed.has(q) || q === skip) continue;
+      if (claimed.has(q) || isSkip(q)) continue;
       if (SIG[k][q] > bs && topRow[q] === i && !tied[q]){ bs = SIG[k][q]; bp = q; }
     }
     if (bp >= 0) take(i, bp, [{ p: bp, s: bs }]);
