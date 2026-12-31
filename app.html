@@ -798,7 +798,7 @@ function show(scr){
 /* Shown in the header. Bumped with any change worth being able to confirm
    from the page itself, because "am I even running the new version?" cost a
    round of this otherwise. */
-const BUILD = "v17 · 31 Dec · app.html";
+const BUILD = "v18 · 31 Dec · app.html";
 async function boot(){
   const hb = $("hdrbuild"); if (hb) hb.textContent = BUILD;
   if (location.hash.indexOf("#share=") === 0){ return viewerBoot(location.hash.slice(7)); }
@@ -1476,12 +1476,22 @@ function ocrTableRows(words, W){
     const gaps = [];
     for (let j = 1; j < ws.length; j++) gaps.push({ g: ws[j].x0 - ws[j-1].x1, x: ws[j].x0 });
     const widest = gaps.reduce((a, b) => (b.g > a.g ? b : a));
-    const typical = med(gaps.map(o => o.g));
-    if (widest.g > Math.max((typical || 0) * 1.6, W * 0.004)) descxs.push(widest.x);
+    /* Compare the widest gap with the OTHER gaps on the line. Measuring it
+       against the median of all of them fails on a two-word line, where the
+       median is the widest gap itself and nothing can ever be wider. */
+    const others = gaps.filter(o => o !== widest).map(o => o.g);
+    const typical = others.length ? med(others) : 0;
+    if (widest.g > Math.max(typical * 1.6, W * 0.004)) descxs.push(widest.x);
   }));
   const descX = med(descxs) || W * 0.25;
   const out = [];
   let lastVendor = "";
+  /* Running total of the lines a single cheque is covering so far. The last of
+     those lines carries the cheque total beside its own figure, and with only
+     two figures on the row - a line with no tax - there is no net + tax = total
+     triple to recognise it by. Recognising it by value instead: the cheque
+     total is what the lines before it, plus this one, come to. */
+  let openSum = 0, openVendor = "";
   all.forEach(({ b, tw }) => {
     const vend = [], desc = [];
     toLines(tw).forEach(ws => ws.forEach(w => { (w.x0 < descX - W * 0.02 ? vend : desc).push(w.t); }));
@@ -1506,6 +1516,14 @@ function ocrTableRows(words, W){
       hst = ms.length >= 3 ? ms[1] : null;
     }
     if (base != null && Math.abs(base - total) <= 0.005){ base = null; hst = null; }
+    if (v && v !== openVendor){ openVendor = v; openSum = 0; }   // a new vendor starts a new cheque
+    let closesCheque = found && ms.length > 3;                   // a total beyond net + tax = total
+    if (!found && ms.length >= 2 && openSum > 0.005){
+      const cheque = ms[ms.length - 1];
+      if (Math.abs(cheque - (openSum + ms[0])) <= 0.02){
+        total = ms[0]; base = null; hst = null; closesCheque = true;
+      }
+    }
     const im = ds.match(/invoice\s*[#3:]*\s*([A-Za-z0-9][\w\/-]{2,})/i);
     /* A vendor paid one cheque for several invoices has its name only on the
        first of its lines; the rest carry it forward, as the spreadsheet
@@ -1513,6 +1531,8 @@ function ocrTableRows(words, W){
        own description and counts as a different vendor. */
     if (v) lastVendor = v;
     const vendor = v || lastVendor || ds.split(/\s+/).slice(0, 3).join(" ");
+    if (!v && !openVendor) openVendor = vendor;
+    openSum = closesCheque ? 0 : openSum + total;
     out.push({ vendor: vendor, inv: im ? im[1] : "", date: "", amount: total, base, hst, desc: ds, gl: "", status: null, note: "", page: null });
   });
   return out.filter(r => {
