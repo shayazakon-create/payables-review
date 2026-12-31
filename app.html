@@ -798,7 +798,7 @@ function show(scr){
 /* Shown in the header. Bumped with any change worth being able to confirm
    from the page itself, because "am I even running the new version?" cost a
    round of this otherwise. */
-const BUILD = "v16 · 30 Dec · app.html";
+const BUILD = "v17 · 31 Dec · app.html";
 async function boot(){
   const hb = $("hdrbuild"); if (hb) hb.textContent = BUILD;
   if (location.hash.indexOf("#share=") === 0){ return viewerBoot(location.hash.slice(7)); }
@@ -1419,6 +1419,31 @@ function ocrTableRows(words, W){
     const b = bands.find(b => Math.abs(b.yc - yc(m)) < h * 1.2);
     if (b) b.items.push(m); else bands.push({ yc: yc(m), items: [m] });
   });
+  /* A band is meant to be one row. On a tight or slightly skewed scan two
+     rows' figures land in the same band, and the row is read as one line:
+     both rows' text run together and one amount kept, with the other
+     amount dropped entirely. Two values in the same column is the
+     giveaway, so split such a band back apart at its widest vertical gap. */
+  const xOverlap = (a, c) => Math.min(a.x1, c.x1) - Math.max(a.x0, c.x0) > Math.min(a.x1 - a.x0, c.x1 - c.x0) * 0.5;
+  const splitBand = b => {
+    if (b.items.length < 2) return [b];
+    let twoInAColumn = false;
+    for (let i = 0; i < b.items.length && !twoInAColumn; i++)
+      for (let j = i + 1; j < b.items.length; j++)
+        if (xOverlap(b.items[i], b.items[j])){ twoInAColumn = true; break; }
+    if (!twoInAColumn) return [b];
+    const ys = [...new Set(b.items.map(yc))].sort((x, y) => x - y);
+    if (ys.length < 2) return [b];
+    let cut = null, widest = -1;
+    for (let i = 1; i < ys.length; i++){ const g = ys[i] - ys[i-1]; if (g > widest){ widest = g; cut = (ys[i] + ys[i-1]) / 2; } }
+    const hi = b.items.filter(m => yc(m) < cut), lo = b.items.filter(m => yc(m) >= cut);
+    if (!hi.length || !lo.length) return [b];
+    const mk = it => ({ yc: it.reduce((s, m) => s + yc(m), 0) / it.length, items: it });
+    return [].concat(splitBand(mk(hi)), splitBand(mk(lo)));
+  };
+  const split = [];
+  bands.forEach(b => split.push.apply(split, splitBand(b)));
+  bands.length = 0; split.forEach(b => bands.push(b));
   bands.sort((a,b) => a.yc - b.yc);
   const med = a => { const s = [...a].sort((x,y) => x - y); return s.length ? s[Math.floor(s.length / 2)] : null; };
   const lineH = med(money.map(m => m.y1 - m.y0)) || 18;
